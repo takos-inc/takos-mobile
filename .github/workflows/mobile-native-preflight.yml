@@ -21,7 +21,7 @@ env:
   BUN_INSTALL_CACHE_DIR: ${{ github.workspace }}/.bun-cache/takos-mobile
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   RUST_TOOLCHAIN: 1.93.1
-  MOBILE_KIT_SOURCE_REF: ${{ inputs.mobile_kit_source_ref || '594e2439744dbde055b7c1a8703c206e7efefcab' }}
+  MOBILE_KIT_SOURCE_REF: ${{ inputs.mobile_kit_source_ref || '625351e027a328ef118507831efee2cd0c9b63cf' }}
 
 jobs:
   repository-contract:

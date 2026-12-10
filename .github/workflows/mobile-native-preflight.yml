@@ -45,7 +45,7 @@ jobs:
       - name: Check out Takos product source (remote push backend reference)
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pinned: v6.0.2 (2026)
         with:
-          repository: tako0614/takos
+          repository: takos-inc/takos
           path: takos
           persist-credentials: false
 

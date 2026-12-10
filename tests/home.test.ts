@@ -65,7 +65,7 @@ test("Capsule previews use the Takos Capsule facade", async () => {
             status: "ready",
             source: {
               type: "git",
-              url: "https://github.com/tako0614/takos-office.git",
+              url: "https://github.com/takos-inc/takos-office.git",
               ref: "main",
               path: "deploy/opentofu",
             },
@@ -82,7 +82,7 @@ test("Capsule previews use the Takos Capsule facade", async () => {
       name: "office",
       status: "ready",
       source: {
-        url: "https://github.com/tako0614/takos-office.git",
+        url: "https://github.com/takos-inc/takos-office.git",
         ref: "main",
         path: "deploy/opentofu",
       },
@@ -299,7 +299,7 @@ test("loadTakosMobileHome reads installed Capsules and authorized launcher surfa
             status: "ready",
             source: {
               type: "git",
-              url: "https://github.com/tako0614/takos-office.git",
+              url: "https://github.com/takos-inc/takos-office.git",
               ref: "main",
               path: "deploy/opentofu",
             },
@@ -533,7 +533,7 @@ test("loadTakosMobileHome reads installed Capsules and authorized launcher surfa
           name: "jp.takos.office",
           status: "ready",
           source: {
-            url: "https://github.com/tako0614/takos-office.git",
+            url: "https://github.com/takos-inc/takos-office.git",
             ref: "main",
             path: "deploy/opentofu",
           },

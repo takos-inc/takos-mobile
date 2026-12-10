@@ -4,6 +4,13 @@ export const productAdapter: MobileProductAdapter = {
   product: "takos",
   appName: "Takos",
   hostNoun: "Takos host",
+  hostCenterLabel: "Takosumi",
+  hostCenterUrl: "https://app.takosumi.com/install",
+  hostCenterProduct: "takos",
+  hostCenterSource: {
+    git: "https://github.com/takos-inc/takos.git",
+    path: "deploy/takoform-edge-v1",
+  },
   urlPlaceholder: "https://workspace.example.com",
   primaryActionLabel: "Connect to Takos",
   // Takos brand red, kept equal to the `theme-color` the Takos web app

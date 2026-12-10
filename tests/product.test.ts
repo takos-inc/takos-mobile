@@ -1,12 +1,49 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import {
+  createFirstRunActions,
+  createHostCenterHref,
+  createTakosumiAppConnectHref,
+  parseMobileConnectInput,
+  takosumiAppHandoffFromSearch,
+} from "@takosjp/mobile-kit";
 
 import { productAdapter } from "../src/product.ts";
 
-test("Takos mobile does not advertise host creation without a releasable distribution", () => {
-  expect(productAdapter).not.toHaveProperty("hostCenterLabel");
-  expect(productAdapter).not.toHaveProperty("hostCenterUrl");
-  expect(productAdapter).not.toHaveProperty("hostCenterSource");
+test("Takos mobile exposes Takosumi Host Center install roundtrip", () => {
+  expect(createFirstRunActions(productAdapter).map((action) => action.id)).toEqual(
+    ["url", "qr", "host"],
+  );
+  const nonce = "nonce_0123456789ABCDEF";
+  const hostCenter = new URL(
+    createHostCenterHref({
+      adapter: productAdapter,
+      returnUri: "takos://connect",
+      handoffNonce: nonce,
+    }),
+  );
+  expect(hostCenter.origin + hostCenter.pathname).toBe(
+    "https://app.takosumi.com/install",
+  );
+  expect(hostCenter.searchParams.get("git")).toBe(
+    "https://github.com/takos-inc/takos.git",
+  );
+  expect(hostCenter.searchParams.get("path")).toBe("deploy/takoform-edge-v1");
+  expect(hostCenter.searchParams.get("product")).toBe("takos");
+  expect(hostCenter.searchParams.get("return_uri")).toBe("takos://connect");
+  expect(hostCenter.searchParams.get("handoff_nonce")).toBe(nonce);
+
+  const handoff = takosumiAppHandoffFromSearch(hostCenter.search);
+  expect(handoff).toBeDefined();
+  const returnHref = createTakosumiAppConnectHref({
+    handoff: handoff!,
+    hostUrl: "https://workspace.example.com",
+  });
+  expect(returnHref).toBeDefined();
+  const payload = parseMobileConnectInput(returnHref!);
+  expect(payload.hostUrl).toBe("https://workspace.example.com");
+  expect(payload.product).toBe("takos");
+  expect(payload.handoffNonce).toBe(nonce);
 });
 
 test("Takos mobile requests Takos API and Capsule delegation scopes", () => {

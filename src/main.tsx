@@ -137,12 +137,38 @@ renderMobileClientApp<TakosMobileHome>({
   },
   homeLabel: "workspace",
   copy: {
+    eyebrow: "PERSONAL AI WORKSPACE",
     // The Takos octopus mark, mirrored from this shell's own app icon, so the
-    // onboarding shows the product logo instead of an "T" initial.
+    // onboarding shows the product logo instead of a "T" initial.
     brandLogoUrl: "/brand/takos.png",
+    onboardingTitle: "Choose how to connect",
     summary:
-      "Connect to an existing Takos host by URL or a trusted QR payload.",
+      "Start a personal Takos host with Takosumi, or connect to an existing host by URL or QR.",
+    // Mirror of takosumi/dashboard/public/tako.png, matching yurucommu-mobile
+    // and yurumeet-mobile so the Host Center choice shows the Takosumi mark.
+    hostCenterIconUrl: "/brand/takosumi.png",
+    takosumiActionLabel: "Start with Takosumi",
+    takosumiActionDescription:
+      "Deploy or connect your Takos host through Takosumi",
+    manualActionLabel: "Enter host URL manually",
+    manualActionDescription:
+      "Connect to an existing self-hosted or Cloudflare Takos URL",
+    manualBackLabel: "Back to connection options",
+    manualStepLead:
+      "Enter your Takos host URL or scan a trusted connection QR code.",
+    qrActionLabel: "Scan connection QR",
+    customHostCenterToggleLabel: "Use another Takosumi instance",
+    customHostCenterPlaceholder: "https://takosumi.example.com",
+    customHostCenterApplyLabel: "Start with this Takosumi",
+    customHostCenterInvalidMessage:
+      "Enter a valid https:// Takosumi URL.",
+    roundtripVerifiedBanner:
+      "Connected from Takosumi — verify the host and sign in",
     connectLabel: "Host URL or QR payload",
+    connectRetryLabel: "Retry connection",
+    connectRetryStatus: "Could not reach that Takos host.",
+    startupFailedStatus: "Startup failed.",
+    startupRetryLabel: "Retry",
     discoveredHeading: "Discovered host",
     homeFallbackTitle: "Workspace",
     lockedSessionTitle: "Takos session locked",
@@ -151,6 +177,18 @@ renderMobileClientApp<TakosMobileHome>({
     homeTitle: (home) => home?.userName,
     metricsLabel: "Workspace summary",
     shortcutsLabel: "Workspace shortcuts",
+    accountsLabel: "Accounts",
+    savedAccountsLabel: "Saved accounts",
+    addAccountLabel: "Add account",
+    cancelAddAccountLabel: "Cancel",
+    activeAccountLabel: "Active",
+    signOutAccountLabel: "Sign out",
+    switchToSavedAccountLabel: "Switch to saved account",
+    discoveredWhileSignedInHeading: "Another Takos host found",
+    signInToAddLabel: "Sign in to add",
+    dismissDiscoveryLabel: "Dismiss",
+    signInUnavailableMessage:
+      "This host has not enabled mobile app sign-in. Ask the host operator to configure a mobile OIDC client.",
     // Shown before sign-in on a host this device has never signed in to (a
     // link can name any host); the kit's default is Japanese.
     firstTimeHostWarning:

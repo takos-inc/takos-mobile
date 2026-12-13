@@ -2,16 +2,21 @@
 
 Tauri-first mobile client shell for Takos.
 
-The shell is a client for an existing Takos host URL. Creating and managing a
-host remains a Takosumi/operator responsibility; this client does not advertise
-a host-creation action until an official immutable Takos release and complete
-bootstrap path are available.
+Takos Mobile connects to any personal Takos host by URL or QR payload, or starts
+the **Takosumi App Install Roundtrip** so users can deploy or pick an existing
+Takos host in Takosumi (via the Takosumi mobile app when installed or the system
+browser otherwise) and return cleanly to this client. Host provisioning and
+lifecycle authority remain with Takosumi and the host operator.
 
 ## What you can do
 
-- connect to an existing Takos host by URL or QR payload, and reconnect from a
-  recent-host list
-- sign in with OIDC PKCE, restore and refresh the session, and unlock saved
+- start with **Takosumi** (`https://app.takosumi.com/install` or any custom
+  self-hosted `https://<origin>/install` Takosumi instance) and return via a
+  nonce-verified `takos://connect` deep link
+- connect to an existing Takos host by manual HTTPS URL or QR payload, and
+  reconnect from a recent-host list
+- sign in with OIDC PKCE (or host password login when advertised), restore and
+  refresh the session, manage multiple saved accounts/hosts, and unlock saved
   sessions with biometrics
 - read and continue chats natively: home summary, recent chat cards, full-thread
   transcript browser, quick composer, and inline replies
@@ -24,13 +29,32 @@ bootstrap path are available.
 - hand off to the connected host's own screens through route handoff and the
   in-app browser
 
+## Architecture
+
+Takos Mobile is a thin product shell built on the standalone
+[`@takosjp/mobile-kit`](https://github.com/tako0614/mobile-kit) foundation
+checked out beside this repository at `../mobile-kit`:
+
+- **Shared foundation (`../mobile-kit`)**: host discovery (`/.well-known/takos`
+  and `/.well-known/takosumi`), OIDC PKCE & token refresh, multi-account
+  Stronghold credential storage, Takosumi `/install` roundtrip nonce generation
+  & callback validation, and shared Solid onboarding/shell chrome.
+- **Product shell (`src/`)**: Takos host API clients (workspace home, chat/SSE
+  runs, agent tasks, memories, Capsules, notifications, pushers), product copy,
+  and same-origin route handoff (`src/host-route.ts`).
+- **Native layer (`src-tauri/`)**: Tauri v2 configuration, fail-closed WebView
+  CSP, mobile/desktop capabilities, and product-owned `keystore` and
+  `mobile-push` plugins.
+
 ## Getting started
 
-You need a running Takos host URL, Bun, and the Tauri mobile prerequisites.
+You need an adjacent `../mobile-kit` checkout, Bun, and (for native builds) the
+Tauri mobile prerequisites.
 
 ```sh
-bun install
-bun run mobile:doctor          # check the local native toolchain
+bun install --frozen-lockfile
+bun run check                  # portable gate: fmt:check, typecheck, test, build
+bun run mobile:doctor          # check config, capabilities, plugins, and native toolchain
 bun run tauri:android:init     # or: bun run tauri:ios:init
 bun run tauri:android:dev      # or: bun run tauri:ios:dev
 ```
@@ -64,7 +88,41 @@ provider configuration and physical-device evidence listed below.
   Takos API scopes
 - connected host URL copy through the shared clipboard text seam
 
-### Links (opening from Takosumi, screen links)
+### Links (Takosumi install roundtrip, opening from Takosumi, screen links)
+
+#### Takosumi App Install Roundtrip
+
+Tapping **Start with Takosumi** (or entering a custom `https://<origin>` under
+**Use another Takosumi instance**) generates a single-use 192-bit
+`handoff_nonce` (30-minute TTL) and opens the HTTPS install entrypoint through
+the OS URL handler (`openSystemUrl`, never an in-app browser sheet) so iOS
+Universal Links and Android App Links launch the Takosumi app when installed or
+fall back to the system browser otherwise:
+
+```text
+https://app.takosumi.com/install
+  ?git=https%3A%2F%2Fgithub.com%2Ftakos-inc%2Ftakos.git
+  &path=deploy%2Ftakoform-edge-v1
+  &product=takos
+  &return_uri=takos%3A%2F%2Fconnect
+  &handoff_nonce=<nonce>
+```
+
+After deploying or picking an existing Takos host, Takosumi returns to this app
+via:
+
+```text
+takos://connect?host_url=<encoded-https-origin>&product=takos&handoff_nonce=<nonce>
+```
+
+The client validates scheme (`takos`), action (`connect`), parameter uniqueness,
+product match, HTTPS origin, and constant-time one-time `handoff_nonce` match,
+discovers `/.well-known/takos`, and always requires explicit user confirmation
+and sign-in via a supported host-advertised authentication method (OIDC PKCE or
+host password login when advertised; never silent auto-login). Transient post-deploy discovery
+errors retain the host and pending nonce for explicit retry.
+
+#### Opening from Takosumi & screen links
 
 When Takosumi opens this app as a screen's native client, it fills the trusted
 template for this app (`jp.takos.mobile`, scheme `takos`) with the screen URL's
@@ -82,7 +140,8 @@ to the same host, the app just opens.
 Screen links (`takos://open?path=/…`, optionally with `host_url=`, and
 `takos://open?url=https://<host>/…`), the workspace shortcuts, the home cards
 and tapped notifications go through one route handoff: it opens that screen of
-the connected host in the system browser, which uses its own Takos web
+the connected host in the in-app browser on mobile (or the system browser where
+no in-app browser is available), which uses its own Takos web
 session (the mobile bearer token is never passed on). Links accept only
 absolute paths on the connected host's origin. Non-http(s) URLs, paths that
 resolve to another origin (`//host`, `/\host`), whitespace or control

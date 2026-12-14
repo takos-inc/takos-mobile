@@ -53,18 +53,13 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
                 next: Activity,
                 savedInstanceState: Bundle?,
             ) {
+                // Do not re-attach in onActivityCreated: if Tauri replaces the
+                // plugin instance during the new Activity's onCreate, the
+                // replacement's load() will retire this instance before
+                // onActivityResumed runs.
                 if (MobilePushRuntime.isRetired(this@MobilePushPlugin)) {
                     next.application.unregisterActivityLifecycleCallbacks(this)
-                    return
                 }
-                if (next.javaClass != hostActivityClass) return
-                val replacedActivity = next !== currentActivity
-                currentActivity = next
-                MobilePushRuntime.attach(
-                    this@MobilePushPlugin,
-                    resetListeners = replacedActivity,
-                )
-                handleNotificationTap(next.intent)
             }
 
             override fun onActivityStarted(next: Activity) {}

@@ -225,8 +225,20 @@ jobs:
             --platform android --dry-run --strict
 
       - name: Build unsigned Android debug APK
-        run: bun run tauri:android:build -- --debug --target aarch64 --apk --ci
+        shell: bash
         working-directory: takos-mobile
+        run: |
+          set -euo pipefail
+          for attempt in 1 2; do
+            if bun run tauri:android:build -- --debug --target aarch64 --apk --ci; then
+              exit 0
+            fi
+            if [[ "${attempt}" -eq 2 ]]; then
+              exit 1
+            fi
+            echo "Android build attempt ${attempt} failed (retrying once for transient Maven/Gradle HTTP 429)..." >&2
+            sleep 15
+          done
 
       - name: Inspect built Android debug APK
         shell: bash

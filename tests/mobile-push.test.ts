@@ -354,6 +354,68 @@ test("Takos native push guards delayed permission grant after sign-out and preve
   ).toHaveLength(1);
 });
 
+test("Takos native push prevents stale token or old subscription teardown from disturbing Session B listeners", async () => {
+  const invoked: string[] = [];
+  let releaseOldToken!: () => void;
+  let listenerACleaned = 0;
+  let listenerBCleaned = 0;
+  let listenerCount = 0;
+
+  const module = createTakosMobilePushPluginModule({
+    invoke: (async (command: string) => {
+      invoked.push(command);
+      if (command === "plugin:mobile-push|get_token") {
+        await new Promise<void>((resolve) => {
+          releaseOldToken = resolve;
+        });
+        return { token: "session-a-token", provider: "fcm", environment: "production" };
+      }
+      return undefined;
+    }) as typeof invoke,
+    addPluginListener: (async () => {
+      listenerCount += 1;
+      const id = listenerCount;
+      return listener(() => {
+        if (id === 1) listenerACleaned += 1;
+        else listenerBCleaned += 1;
+      });
+    }) as typeof addPluginListener,
+  });
+
+  // Session A activates listener and starts getToken, then signs out.
+  const subA = await module.onNotificationTapped!(() => undefined);
+  const oldTokenPromise = module.getToken();
+  await module.unregister!();
+
+  // Session B activates its tap listener BEFORE calling getToken().
+  const subB = await module.onNotificationTapped!(() => undefined);
+  expect(
+    invoked.filter((command) => command === "plugin:mobile-push|activate_event"),
+  ).toHaveLength(2);
+
+  // Session A's delayed getToken resolves: must NOT call unregister() on Session B!
+  releaseOldToken();
+  await expect(oldTokenPromise).rejects.toThrow("cancelled by sign-out");
+  expect(
+    invoked.filter((command) => command === "plugin:mobile-push|unregister"),
+  ).toHaveLength(1);
+
+  // Session A's old handle tears down late: must clean listener A WITHOUT deactivating Session B!
+  await subA.unregister();
+  expect(listenerACleaned).toBe(1);
+  expect(listenerBCleaned).toBe(0);
+  expect(
+    invoked.filter((command) => command === "plugin:mobile-push|deactivate_event"),
+  ).toHaveLength(0);
+
+  // Session B's own teardown still deactivates normally.
+  await subB.unregister();
+  expect(listenerBCleaned).toBe(1);
+  expect(
+    invoked.filter((command) => command === "plugin:mobile-push|deactivate_event"),
+  ).toHaveLength(1);
+});
+
 test("iOS native push uses public-API APNs environment and foreground presentation without SecTask", () => {
   const source = readFileSync(
     new URL(

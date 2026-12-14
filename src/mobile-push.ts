@@ -26,10 +26,11 @@ export function createTakosMobilePushPluginModule(
   adapters: TakosMobilePushTauriAdapters = defaultAdapters,
 ): TauriMobilePushPluginModule {
   let sessionEpoch = 0;
-  let latestTokenSeq = 0;
+  let sessionActivitySeq = 0;
   const latestListenerSeq = new Map<PushEventName, number>();
   const getSessionEpoch = () => sessionEpoch;
   const claimListenerSeq = (event: PushEventName) => {
+    sessionActivitySeq += 1;
     const next = (latestListenerSeq.get(event) ?? 0) + 1;
     latestListenerSeq.set(event, next);
     return next;
@@ -40,6 +41,7 @@ export function createTakosMobilePushPluginModule(
   return {
     async requestPermission() {
       const startedEpoch = sessionEpoch;
+      sessionActivitySeq += 1;
       const result = await adapters.invoke<unknown>(
         `${COMMAND_PREFIX}request_permission`,
       );
@@ -52,14 +54,14 @@ export function createTakosMobilePushPluginModule(
     },
     async getToken() {
       const startedEpoch = sessionEpoch;
-      const tokenSeq = ++latestTokenSeq;
+      const tokenActivitySeq = ++sessionActivitySeq;
       const result = await adapters.invoke<unknown>(
         `${COMMAND_PREFIX}get_token`,
       );
       if (sessionEpoch !== startedEpoch) {
-        // Only run corrective native unregister if no newer session has started
-        // a subsequent getToken() since sign-out.
-        if (latestTokenSeq === tokenSeq) {
+        // Only run corrective native unregister if no newer session activity
+        // (permission, listener activation, or token request) started since.
+        if (sessionActivitySeq === tokenActivitySeq) {
           await adapters
             .invoke(`${COMMAND_PREFIX}unregister`)
             .catch(() => undefined);
@@ -187,11 +189,15 @@ async function addActivatedListener<
           }
         }
         if (!eventDeactivated) {
-          try {
-            await deactivateEventWithRetry(adapters, event);
+          if (!lifecycle.isLatestListenerSeq(event, listenerSeq)) {
             eventDeactivated = true;
-          } catch (error) {
-            if (firstError === undefined) firstError = error;
+          } else {
+            try {
+              await deactivateEventWithRetry(adapters, event);
+              eventDeactivated = true;
+            } catch (error) {
+              if (firstError === undefined) firstError = error;
+            }
           }
         }
         if (firstError !== undefined) {

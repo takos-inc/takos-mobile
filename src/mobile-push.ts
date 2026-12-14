@@ -146,7 +146,9 @@ async function addActivatedListener<
       // Preserve the activation failure while still attempting native cleanup.
     }
     if (lifecycle.isLatestListenerSeq(event, listenerSeq)) {
-      await deactivateEventWithRetry(adapters, event).catch(() => undefined);
+      await deactivateEventWithRetry(adapters, event, () =>
+        lifecycle.isLatestListenerSeq(event, listenerSeq),
+      ).catch(() => undefined);
     }
     throw error;
   }
@@ -156,7 +158,9 @@ async function addActivatedListener<
     active = false;
     await unregisterListenerWithRetry(listener).catch(() => undefined);
     if (lifecycle.isLatestListenerSeq(event, listenerSeq)) {
-      await deactivateEventWithRetry(adapters, event).catch(() => undefined);
+      await deactivateEventWithRetry(adapters, event, () =>
+        lifecycle.isLatestListenerSeq(event, listenerSeq),
+      ).catch(() => undefined);
     }
     return {
       async unregister() {
@@ -193,7 +197,9 @@ async function addActivatedListener<
             eventDeactivated = true;
           } else {
             try {
-              await deactivateEventWithRetry(adapters, event);
+              await deactivateEventWithRetry(adapters, event, () =>
+                lifecycle.isLatestListenerSeq(event, listenerSeq),
+              );
               eventDeactivated = true;
             } catch (error) {
               if (firstError === undefined) firstError = error;
@@ -219,14 +225,21 @@ async function addActivatedListener<
 async function deactivateEventWithRetry(
   adapters: TakosMobilePushTauriAdapters,
   event: PushEventName,
+  shouldContinue: () => boolean = () => true,
 ): Promise<void> {
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (!shouldContinue()) {
+      return;
+    }
     try {
       await setEventActive(adapters, event, false);
       return;
     } catch (error) {
       lastError = error;
+      if (!shouldContinue()) {
+        return;
+      }
     }
   }
   throw lastError;

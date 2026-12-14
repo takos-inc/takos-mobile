@@ -416,6 +416,40 @@ test("Takos native push prevents stale token or old subscription teardown from d
   ).toHaveLength(1);
 });
 
+test("Takos native push aborts stale deactivate_event retry if Session B activates while first attempt is pending", async () => {
+  let deactivateAttempts = 0;
+  let rejectFirstDeactivate!: (error: Error) => void;
+
+  const module = createTakosMobilePushPluginModule({
+    invoke: (async (command: string) => {
+      if (command === "plugin:mobile-push|deactivate_event") {
+        deactivateAttempts += 1;
+        if (deactivateAttempts === 1) {
+          await new Promise<void>((_, reject) => {
+            rejectFirstDeactivate = reject;
+          });
+        }
+      }
+      return undefined;
+    }) as typeof invoke,
+    addPluginListener: (async () => listener()) as typeof addPluginListener,
+  });
+
+  const subA = await module.onNotificationReceived!(() => undefined);
+  // Session A starts unregister; first deactivate_event attempt is pending.
+  const subAUnregister = subA.unregister();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(deactivateAttempts).toBe(1);
+
+  // Session B installs a newer listener while Session A's first deactivate attempt is in flight.
+  await module.onNotificationReceived!(() => undefined);
+
+  // Session A's first deactivate attempt fails: retry MUST abort without a second deactivate_event!
+  rejectFirstDeactivate(new Error("transient deactivate failure"));
+  await subAUnregister;
+  expect(deactivateAttempts).toBe(1);
+});
+
 test("iOS native push uses public-API APNs environment and foreground presentation without SecTask", () => {
   const source = readFileSync(
     new URL(

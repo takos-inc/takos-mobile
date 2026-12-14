@@ -27,6 +27,7 @@ internal object MobilePushRuntime {
     private val suppressedEvents = mutableSetOf<String>()
     private val pendingEvents = mutableMapOf<String, ArrayDeque<JSObject>>()
     private var plugin: MobilePushPlugin? = null
+    private var lastAttachedPlugin: MobilePushPlugin? = null
     private var registrationEnabled = false
     private var registrationGeneration = 0L
 
@@ -85,16 +86,17 @@ internal object MobilePushRuntime {
     @Synchronized
     fun attach(next: MobilePushPlugin, resetListeners: Boolean = false) {
         if (next in retiredPlugins) return
-        val previous = plugin
-        if (previous === next) {
+        val previous = plugin ?: lastAttachedPlugin
+        if (previous != null && previous !== next) {
+            retiredPlugins.add(previous)
+            pluginActivatedEvents.remove(previous)
+        }
+        lastAttachedPlugin = next
+        if (plugin === next) {
             if (resetListeners) {
                 pluginActivatedEvents[next] = mutableSetOf()
             }
             return
-        }
-        if (previous != null) {
-            retiredPlugins.add(previous)
-            pluginActivatedEvents.remove(previous)
         }
         plugin = next
         pluginActivatedEvents[next] = mutableSetOf()

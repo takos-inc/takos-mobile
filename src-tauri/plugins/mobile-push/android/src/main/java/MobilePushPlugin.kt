@@ -62,21 +62,12 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
                 }
             }
 
-            override fun onActivityStarted(next: Activity) {}
+            override fun onActivityStarted(next: Activity) {
+                adoptLiveActivityIfRetained(next, this)
+            }
 
             override fun onActivityResumed(next: Activity) {
-                if (MobilePushRuntime.isRetired(this@MobilePushPlugin)) {
-                    next.application.unregisterActivityLifecycleCallbacks(this)
-                    return
-                }
-                if (next.javaClass != hostActivityClass) return
-                val replacedActivity = next !== currentActivity
-                currentActivity = next
-                MobilePushRuntime.attach(
-                    this@MobilePushPlugin,
-                    resetListeners = replacedActivity,
-                )
-                handleNotificationTap(next.intent)
+                adoptLiveActivityIfRetained(next, this)
             }
 
             override fun onActivityPaused(next: Activity) {}
@@ -94,6 +85,24 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
                 }
             }
         }
+
+    private fun adoptLiveActivityIfRetained(
+        next: Activity,
+        callbacks: Application.ActivityLifecycleCallbacks,
+    ) {
+        if (MobilePushRuntime.isRetired(this)) {
+            next.application.unregisterActivityLifecycleCallbacks(callbacks)
+            return
+        }
+        if (next.javaClass != hostActivityClass) return
+        val replacedActivity = next !== currentActivity
+        currentActivity = next
+        MobilePushRuntime.attach(
+            this,
+            resetListeners = replacedActivity,
+        )
+        handleNotificationTap(next.intent)
+    }
 
     override fun load(webView: WebView) {
         super.load(webView)

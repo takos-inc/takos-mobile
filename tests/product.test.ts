@@ -5,6 +5,7 @@ import {
   createHostCenterHref,
   createTakosumiAppConnectHref,
   parseMobileConnectInput,
+  parseTakosumiConnectCallback,
   takosumiAppHandoffFromSearch,
 } from "@takosjp/mobile-kit";
 
@@ -44,6 +45,33 @@ test("Takos mobile exposes Takosumi Host Center install roundtrip", () => {
   expect(payload.hostUrl).toBe("https://workspace.example.com");
   expect(payload.product).toBe("takos");
   expect(payload.handoffNonce).toBe(nonce);
+
+  const verified = parseTakosumiConnectCallback({
+    callbackUrl: returnHref!,
+    adapter: productAdapter,
+    expectedNonce: nonce,
+    requireVerifiedNonce: true,
+  });
+  expect(verified.roundtripVerified).toBe(true);
+  expect(verified.payload.hostUrl).toBe("https://workspace.example.com");
+
+  for (const spoofed of [
+    `yurucommu://connect?host_url=https%3A%2F%2Fworkspace.example.com&product=takos&handoff_nonce=${nonce}`,
+    `takos://connect?host_url=https%3A%2F%2Fworkspace.example.com&product=yurucommu&handoff_nonce=${nonce}`,
+    `takos://connect?host_url=https%3A%2F%2Fworkspace.example.com&host_url=https%3A%2F%2Fevil.example&handoff_nonce=${nonce}`,
+    `takos://connect?host_url=http%3A%2F%2F127.0.0.1%3A8787&product=takos&handoff_nonce=${nonce}`,
+  ]) {
+    expect(
+      () =>
+        parseTakosumiConnectCallback({
+          callbackUrl: spoofed,
+          adapter: productAdapter,
+          expectedNonce: nonce,
+          requireVerifiedNonce: true,
+        }),
+      spoofed,
+    ).toThrow();
+  }
 });
 
 test("Takos mobile requests Takos API and Capsule delegation scopes", () => {

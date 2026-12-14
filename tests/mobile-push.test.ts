@@ -293,10 +293,15 @@ test("iOS native push uses public-API APNs environment and foreground presentati
   expect(willPresentMatch).not.toBeNull();
   const willPresentBody = willPresentMatch![0];
   expect(willPresentBody).toContain("UNPushNotificationTrigger.self");
+  expect(willPresentBody).toContain("isSessionPushSuppressed()");
   const bannerIdx = willPresentBody.indexOf("[.banner, .list, .sound, .badge]");
   const forwardIdx = willPresentBody.indexOf("forwardedDelegate");
   expect(bannerIdx).toBeGreaterThanOrEqual(0);
   expect(forwardIdx).toBeGreaterThan(bannerIdx);
+  // Explicit sign-out (unregister) clears and suppresses all session-scoped events
+  // even before JS listeners are activated.
+  expect(source).toContain("self.pendingEvents.removeAll()");
+  expect(source).toContain("self.suppressedEvents.formUnion(allowedEvents)");
 });
 
 test("Android mobile-push plugin declares appcompat, Firebase BoM 34.19.0, and guards uninitialized Firebase", () => {
@@ -327,9 +332,10 @@ test("Android mobile-push plugin declares appcompat, Firebase BoM 34.19.0, and g
     'implementation(platform("com.google.firebase:firebase-bom:34.19.0"))',
   );
 
-  // P2-Firebase: check FirebaseApp.getApps(activity).isNotEmpty() and catch
+  // P2-Firebase: check FirebaseApp.getApps(currentActivity).isNotEmpty() and catch
   // IllegalStateException before posting timeouts in getToken() and unregister().
-  expect(plugin).toContain("FirebaseApp.getApps(activity).isNotEmpty()");
+  expect(plugin).toContain("FirebaseApp.getApps(currentActivity).isNotEmpty()");
+  expect(plugin).toContain("override fun onResume(activity: AppCompatActivity)");
   expect(plugin).toContain("catch (_: IllegalStateException)");
   const getTokenStart = plugin.indexOf("fun getToken(");
   const unregisterStart = plugin.indexOf("fun unregister(");
@@ -357,16 +363,23 @@ test("Android mobile-push plugin declares appcompat, Firebase BoM 34.19.0, and g
   expect(unregTimeoutIdx).toBeGreaterThan(unregInitIdx);
   expect(unregTimeoutIdx).toBeGreaterThan(unregCatchIdx);
 
-  // P1-08 & sign-out/recreation invariants: listener activation tracked per
-  // MobilePushPlugin instance, sign-out suppression survives Activity
-  // recreation, and obsolete plugin instances cannot reclaim dispatch.
+  // P1-08 & lifecycle invariants: listener activation tracked per
+  // MobilePushPlugin instance, retained singleton plugins re-attach cleanly
+  // after Activity recreation, replaced plugins are retired, sign-out clears
+  // and suppresses all session events before listener activation, and each
+  // registration attempt gets an independent generation.
   expect(runtime).toContain("WeakHashMap<MobilePushPlugin, MutableSet<String>>");
+  expect(runtime).toContain("retiredPlugins");
+  expect(runtime).toContain("fun ensureAttached(current: MobilePushPlugin)");
+  expect(runtime).toContain("fun disableRegistrationIfCurrent(generation: Long): Boolean");
+  expect(runtime).toContain("suppressedEvents.addAll(ALL_PUSH_EVENTS)");
   expect(runtime).toContain("private val suppressedEvents = mutableSetOf<String>()");
   expect(runtime).not.toContain("suppressedEvents.clear()");
   expect(runtime).toContain("fun deactivate(event: String, current: MobilePushPlugin)");
-  expect(runtime).toContain("if (plugin !== current) return");
+  expect(runtime).toContain("if (current in retiredPlugins) return");
   expect(runtime).toContain("return@synchronized emptyList<JSObject>()");
   expect(plugin).toContain("MobilePushRuntime.deactivate(event, this)");
+  expect(plugin).toContain("MobilePushRuntime.ensureAttached(this)");
 });
 
 test("native push token requests have an explicit timeout", () => {

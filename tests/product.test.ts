@@ -11,6 +11,10 @@ import {
 } from "@takosjp/mobile-kit";
 
 import { takosMobileClientCopy, takosMobileShellCopy } from "../src/copy.ts";
+import {
+  createTauriRoutedFetch,
+  isTauriInternalOrLocalRequest,
+} from "../src/native.ts";
 import { productAdapter } from "../src/product.ts";
 import { inspectOpaqueRgbPng } from "../scripts/inspect-ios-app.mjs";
 
@@ -162,7 +166,8 @@ test("Takos mobile hardens redirect guard, biometric status, CSP, viewport safe-
     };
   };
 
-  expect(nativeSource).toContain("createTauriSafeFetch(tauriFetch)");
+  expect(nativeSource).toContain("createTauriSafeFetch(");
+  expect(nativeSource).toContain("installTauriSafeGlobalFetch(tauriFetch)");
   expect(nativeSource).toContain("checkStatus");
   expect(html).toContain("viewport-fit=cover");
   // No inline <script> blocks (all script tags must have an external src).
@@ -251,4 +256,82 @@ test("All checked-in iOS AppIcons are opaque RGB PNGs (colorType=2, no alpha/tRN
     const bytes = readFileSync(new URL(name, iosIconsDir));
     expect(inspectOpaqueRgbPng(bytes), name).toBeNull();
   }
+});
+
+test("Tauri routed global fetch preserves WebView IPC transport without recursion while blocking external redirects", async () => {
+  expect(
+    isTauriInternalOrLocalRequest("ipc://localhost/plugin%3Astore%7Cload"),
+  ).toBe(true);
+  expect(
+    isTauriInternalOrLocalRequest("http://ipc.localhost/plugin%3Ahttp%7Cfetch"),
+  ).toBe(true);
+  expect(isTauriInternalOrLocalRequest("tauri://localhost/assets/logo.svg")).toBe(
+    true,
+  );
+  expect(
+    isTauriInternalOrLocalRequest("/assets/logo.svg", "tauri://localhost/"),
+  ).toBe(true);
+  expect(isTauriInternalOrLocalRequest("https://takos.example/api/spaces")).toBe(
+    false,
+  );
+
+  let ipcFetchCalls = 0;
+  let nativeFetchCalls = 0;
+  let observedMaxRedirections: number | undefined;
+  let routedFetch!: typeof fetch;
+
+  // Simulate Tauri's iOS IPC transport calling routed global fetch("ipc://localhost/...")
+  // from inside plugin:http|fetch and plugin:store|load.
+  const simulatedWebViewFetch = async (input: RequestInfo | URL) => {
+    ipcFetchCalls += 1;
+    expect(ipcFetchCalls).toBeLessThanOrEqual(3);
+    const url =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url;
+    expect(url.startsWith("ipc://localhost/")).toBe(true);
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+
+  const simulatedTauriHttpFetch = async (
+    _input: RequestInfo | URL,
+    init?: RequestInit & { maxRedirections?: number },
+  ) => {
+    nativeFetchCalls += 1;
+    observedMaxRedirections = init?.maxRedirections;
+    // Trigger Tauri IPC through the replaced global fetch (would infinitely recurse
+    // if ipc://localhost were routed back into nativeFetch!).
+    const ipcResponse = await routedFetch(
+      "ipc://localhost/plugin%3Ahttp%7Cfetch",
+      { method: "POST" },
+    );
+    expect(ipcResponse.status).toBe(200);
+    return new Response(JSON.stringify({ spaces: [] }), { status: 200 });
+  };
+
+  routedFetch = createTauriRoutedFetch({
+    webViewFetch: simulatedWebViewFetch,
+    nativeFetch: simulatedTauriHttpFetch,
+    getBaseHref: () => "tauri://localhost/",
+  }) as typeof fetch;
+
+  // 1. Direct Tauri store IPC goes straight to WebView fetch (0 nativeFetch calls).
+  const storeRes = await routedFetch("ipc://localhost/plugin%3Astore%7Cload", {
+    method: "POST",
+  });
+  expect(storeRes.status).toBe(200);
+  expect(ipcFetchCalls).toBe(1);
+  expect(nativeFetchCalls).toBe(0);
+
+  // 2. External host request goes through safe native fetch (with maxRedirections: 0),
+  //    whose internal IPC call resolves cleanly via WebView fetch in 1 hop.
+  const apiRes = await routedFetch("https://takos.example/api/spaces", {
+    redirect: "error",
+  });
+  expect(apiRes.status).toBe(200);
+  expect(nativeFetchCalls).toBe(1);
+  expect(ipcFetchCalls).toBe(2);
+  expect(observedMaxRedirections).toBe(0);
 });

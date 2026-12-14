@@ -224,11 +224,14 @@ jobs:
         working-directory: takos-mobile
         run: |
           set -euo pipefail
-          apk="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | sort | head -n 1)"
+          apk="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*arm64*.apk' | sort | head -n 1)"
+          if [[ -z "${apk}" ]]; then
+            apk="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | sort | head -n 1)"
+          fi
           test -n "${apk}"
           build_tools="$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
           test -n "${build_tools}"
-          bun scripts/inspect-android-apk.mjs "${apk}" --build-tools "${build_tools}" --allow-debuggable
+          bun scripts/inspect-android-apk.mjs "${apk}" --build-tools "${build_tools}" --allow-debuggable --expected-abi arm64-v8a
 
   ios:
     name: iOS project and no-sign simulator build
@@ -302,6 +305,9 @@ jobs:
         working-directory: takos-mobile
         run: |
           set -euo pipefail
-          app_bundle="$(find src-tauri/gen/apple/build -type d -name '*.app' | sort | head -n 1)"
+          app_bundle="$(find src-tauri/gen/apple/build -type d -name '*.app' -not -path '*.xcarchive/*' | sort | head -n 1)"
+          if [[ -z "${app_bundle}" ]]; then
+            app_bundle="$(find src-tauri/gen/apple/build -type d -name '*.app' | sort | head -n 1)"
+          fi
           test -n "${app_bundle}"
-          bun scripts/inspect-ios-app.mjs --app "${app_bundle}" --expected-apns-env development
+          bun scripts/inspect-ios-app.mjs --app "${app_bundle}" --expected-apns-env development --expected-arch arm64

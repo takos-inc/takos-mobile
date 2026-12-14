@@ -168,6 +168,7 @@ function collectPngs(dir) {
 export function inspectIosApp({
   appPath,
   expectedApnsEnv = "development",
+  expectedArch,
   projectDir = appDir,
   readPlist = readPlistAsJson,
 }) {
@@ -219,6 +220,16 @@ export function inspectIosApp({
         );
       } else {
         executableArchitectures = (lipo.stdout ?? "").trim();
+        if (
+          expectedArch &&
+          !new RegExp(`\\b${expectedArch.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}\\b`, "u").test(
+            executableArchitectures,
+          )
+        ) {
+          issues.push(
+            `App executable architectures (${executableArchitectures}) do not include ${expectedArch}`,
+          );
+        }
       }
     }
   }
@@ -350,6 +361,8 @@ export function main(args = process.argv.slice(2)) {
       options.appPath = argv.shift();
     } else if (flag === "--expected-apns-env" && argv.length) {
       options.expectedApnsEnv = argv.shift();
+    } else if (flag === "--expected-arch" && argv.length) {
+      options.expectedArch = argv.shift();
     } else {
       throw new Error(`Unknown or incomplete argument: ${flag}`);
     }

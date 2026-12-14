@@ -40,17 +40,23 @@ class PushEventRequest {
     ],
 )
 class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
+    private var currentActivity: Activity = activity
+
     override fun load(webView: WebView) {
         super.load(webView)
+        (webView.context as? Activity)?.let { currentActivity = it }
         MobilePushRuntime.attach(this)
-        handleNotificationTap(activity.intent)
+        handleNotificationTap(currentActivity.intent)
     }
 
     override fun onNewIntent(intent: Intent) {
+        MobilePushRuntime.ensureAttached(this)
         handleNotificationTap(intent)
     }
 
-    override fun onResume() {
+    override fun onResume(activity: AppCompatActivity) {
+        currentActivity = activity
+        MobilePushRuntime.ensureAttached(this)
         handleNotificationTap(activity.intent)
     }
 
@@ -64,7 +70,7 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
             resolvePermission(invoke, true)
             return
         }
-        activity.runOnUiThread {
+        currentActivity.runOnUiThread {
             requestPermissionForAlias(
                 NOTIFICATION_PERMISSION_ALIAS,
                 invoke,
@@ -92,9 +98,7 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
         val registrationTask = try {
             FirebaseMessaging.getInstance().register()
         } catch (_: IllegalStateException) {
-            if (MobilePushRuntime.isRegistrationCurrent(generation)) {
-                MobilePushRuntime.disableRegistration()
-            }
+            MobilePushRuntime.disableRegistrationIfCurrent(generation)
             invoke.reject("FCM installation registration is unavailable.")
             return
         }
@@ -240,14 +244,13 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun isFirebaseInitialized(): Boolean =
-        FirebaseApp.getApps(activity).isNotEmpty()
+        FirebaseApp.getApps(currentActivity).isNotEmpty()
 
     private fun disableFailedRegistration(
         generation: Long,
         unregisterOnDevice: Boolean,
     ) {
-        if (!MobilePushRuntime.isRegistrationCurrent(generation)) return
-        MobilePushRuntime.disableRegistration()
+        if (!MobilePushRuntime.disableRegistrationIfCurrent(generation)) return
         if (unregisterOnDevice) {
             ensureUnregisteredWhenInactive()
         }

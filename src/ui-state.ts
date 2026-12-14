@@ -104,8 +104,13 @@ export function resolveChatRetryProgress(
   content: string,
 ): TakosMobileChatSendProgress | undefined {
   if (!pending) return undefined;
-  if (pending.targetThreadId !== targetThreadId) return undefined;
   if (pending.content !== content) return undefined;
+  const matchesTarget =
+    pending.targetThreadId === targetThreadId ||
+    (pending.targetThreadId === undefined &&
+      pending.progress.threadId !== undefined &&
+      targetThreadId === pending.progress.threadId);
+  if (!matchesTarget) return undefined;
   return pending.progress;
 }
 

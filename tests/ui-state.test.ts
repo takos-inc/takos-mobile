@@ -11,6 +11,7 @@ import {
 } from "../src/chat.ts";
 import {
   loadTakosMobileAgentTasksSection,
+  loadTakosMobileCapsulesSection,
   loadTakosMobileHome,
 } from "../src/home.ts";
 import {
@@ -168,11 +169,25 @@ test("P1-T2 createTakosMobileChatMessage persists stage progress so 503 run retr
   );
   expect(resume).toBeDefined();
 
+  // Even after refreshHome() auto-selects the newly created thread-new,
+  // retrying the unchanged draft MUST still resume savedRetry (no duplicate POST)!
+  const resumeAfterAutoSelect = resolveChatRetryProgress(
+    savedRetry,
+    "thread-new",
+    "Deploy release",
+  );
+  expect(resumeAfterAutoSelect).toEqual(savedRetry.progress);
+
+  // Switching to a different unrelated thread must NOT reuse thread-new progress.
+  expect(
+    resolveChatRetryProgress(savedRetry, "thread-other", "Deploy release"),
+  ).toBeUndefined();
+
   const retried = await createTakosMobileChatMessage({
     session,
-    spaceId: resume?.spaceId,
-    threadId: resume?.threadId,
-    resume,
+    spaceId: resumeAfterAutoSelect?.spaceId,
+    threadId: resumeAfterAutoSelect?.threadId,
+    resume: resumeAfterAutoSelect,
     content: "Deploy release",
     locale: "en",
     fetch: mockFetch,
@@ -798,4 +813,25 @@ test("full transcript preserves leading indentation and trailing newlines and re
   expect(prunedRead["n-1"]).toBeUndefined();
   expect(prunedRead["n-2"]?.loading).toBe(true);
   expect(prunedRead["n-3"]?.error).toBe("still unread");
+
+  // Capsules retry is decoupled from /api/apps failures.
+  const capsules = await loadTakosMobileCapsulesSection({
+    session,
+    spaceId: "me",
+    fetch: async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/apps")) return json({ error: "apps_503" }, 503);
+      return json({
+        capsules: [
+          {
+            capsule_id: "cap-1",
+            name: "Notes",
+            status: "ready",
+          },
+        ],
+      });
+    },
+  });
+  expect(capsules).toHaveLength(1);
+  expect(capsules[0].name).toBe("Notes");
 });

@@ -379,9 +379,22 @@ export async function loadTakosMobileMemoriesSection(input: {
     : [];
 }
 
-export async function loadTakosMobileCapsulesAndAppsSection(input: {
+export async function loadTakosMobileCapsulesSection(input: {
+  readonly session: MobileSession;
+  readonly spaceId: string;
+  readonly fetch?: FetchLike;
+}): Promise<readonly TakosMobileCapsulePreview[]> {
+  return await loadTakosMobileCapsules({
+    session: input.session,
+    spaceId: input.spaceId,
+    fetch: input.fetch,
+  });
+}
+
+export async function loadTakosMobileAppsSection(input: {
   readonly session: MobileSession;
   readonly chatTarget: TakosMobileChatTarget;
+  readonly capsules?: readonly TakosMobileCapsulePreview[];
   readonly fetch?: FetchLike;
 }): Promise<{
   readonly capsules: readonly TakosMobileCapsulePreview[];
@@ -392,11 +405,13 @@ export async function loadTakosMobileCapsulesAndAppsSection(input: {
     fetch: input.fetch,
   });
   const [capsules, launcherSurfaces] = await Promise.all([
-    loadTakosMobileCapsules({
-      session: input.session,
-      spaceId: input.chatTarget.spaceId,
-      fetch: input.fetch,
-    }),
+    input.capsules
+      ? Promise.resolve(input.capsules)
+      : loadTakosMobileCapsules({
+          session: input.session,
+          spaceId: input.chatTarget.spaceId,
+          fetch: input.fetch,
+        }),
     client.json<TakosApps>("/api/apps", {
       headers: { "x-takos-space-id": input.chatTarget.spaceId },
     }),
@@ -410,6 +425,17 @@ export async function loadTakosMobileCapsulesAndAppsSection(input: {
       input.chatTarget,
     ),
   };
+}
+
+export async function loadTakosMobileCapsulesAndAppsSection(input: {
+  readonly session: MobileSession;
+  readonly chatTarget: TakosMobileChatTarget;
+  readonly fetch?: FetchLike;
+}): Promise<{
+  readonly capsules: readonly TakosMobileCapsulePreview[];
+  readonly apps: readonly TakosMobileAppPreview[];
+}> {
+  return await loadTakosMobileAppsSection(input);
 }
 
 interface TakosMe {

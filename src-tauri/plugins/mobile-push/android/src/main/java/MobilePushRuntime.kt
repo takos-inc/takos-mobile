@@ -1,6 +1,7 @@
 package jp.takos.mobile.push
 
 import app.tauri.plugin.JSObject
+import java.util.Collections
 import java.util.WeakHashMap
 
 internal const val EVENT_NOTIFICATION_RECEIVED = "notification-received"
@@ -8,14 +9,21 @@ internal const val EVENT_NOTIFICATION_TAPPED = "notification-tapped"
 internal const val EVENT_TOKEN_REFRESH = "token-refresh"
 
 private const val MAX_PENDING_EVENTS = 32
+private val ALL_PUSH_EVENTS = setOf(
+    EVENT_NOTIFICATION_RECEIVED,
+    EVENT_NOTIFICATION_TAPPED,
+    EVENT_TOKEN_REFRESH,
+)
 
 internal object MobilePushRuntime {
-    // Track listener activation per MobilePushPlugin instance so Activity
-    // recreation queues launch notification taps until the replacement WebView
-    // activates its listener, while preserving explicit sign-out suppression
-    // across Activity recreation until a new session calls activate().
+    // Track listener activation per MobilePushPlugin instance so both retained
+    // and replaced plugins queue launch notification taps across Activity
+    // recreation until the WebView activates its listener, while preserving
+    // explicit sign-out suppression until a new session calls activate().
     private val pluginActivatedEvents =
         WeakHashMap<MobilePushPlugin, MutableSet<String>>()
+    private val retiredPlugins: MutableSet<MobilePushPlugin> =
+        Collections.newSetFromMap(WeakHashMap())
     private val suppressedEvents = mutableSetOf<String>()
     private val pendingEvents = mutableMapOf<String, ArrayDeque<JSObject>>()
     private var plugin: MobilePushPlugin? = null
@@ -24,17 +32,36 @@ internal object MobilePushRuntime {
 
     @Synchronized
     fun beginRegistration(): Long {
-        if (!registrationEnabled) registrationGeneration += 1
+        // Every registration attempt gets a distinct generation so a late
+        // failure from a timed-out attempt cannot disable a newer registration.
+        registrationGeneration += 1
         registrationEnabled = true
         return registrationGeneration
     }
 
     @Synchronized
-    fun disableRegistration(): Long {
+    fun disableRegistration(suppressSessionEvents: Boolean = true): Long {
+        registrationEnabled = false
+        registrationGeneration += 1
+        if (suppressSessionEvents) {
+            pendingEvents.clear()
+            pluginActivatedEvents.values.forEach { it.clear() }
+            suppressedEvents.addAll(ALL_PUSH_EVENTS)
+        } else {
+            pendingEvents.remove(EVENT_TOKEN_REFRESH)
+        }
+        return registrationGeneration
+    }
+
+    @Synchronized
+    fun disableRegistrationIfCurrent(generation: Long): Boolean {
+        if (!registrationEnabled || registrationGeneration != generation) {
+            return false
+        }
         registrationEnabled = false
         registrationGeneration += 1
         pendingEvents.remove(EVENT_TOKEN_REFRESH)
-        return registrationGeneration
+        return true
     }
 
     @Synchronized
@@ -53,9 +80,22 @@ internal object MobilePushRuntime {
 
     @Synchronized
     fun attach(next: MobilePushPlugin) {
-        if (plugin !== next) {
-            plugin = next
-            pluginActivatedEvents.getOrPut(next) { mutableSetOf() }
+        val previous = plugin
+        if (previous != null && previous !== next) {
+            retiredPlugins.add(previous)
+            pluginActivatedEvents.remove(previous)
+        }
+        retiredPlugins.remove(next)
+        plugin = next
+        pluginActivatedEvents.getOrPut(next) { mutableSetOf() }
+    }
+
+    @Synchronized
+    fun ensureAttached(current: MobilePushPlugin) {
+        if (current in retiredPlugins) return
+        if (plugin == null) {
+            plugin = current
+            pluginActivatedEvents.getOrPut(current) { mutableSetOf() }
         }
     }
 
@@ -85,11 +125,16 @@ internal object MobilePushRuntime {
 
     fun activate(event: String, current: MobilePushPlugin) {
         val pending = synchronized(this) {
-            // Ignore late activation calls from a replaced or detached plugin
-            // instance so an obsolete Activity cannot reclaim event dispatch.
-            if (plugin !== current) {
+            // Ignore activation from a plugin instance superseded by a newer
+            // instance, while allowing a retained singleton plugin to re-attach
+            // after Activity recreation (plugin == null).
+            if (current in retiredPlugins) {
                 return@synchronized emptyList<JSObject>()
             }
+            if (plugin != null && plugin !== current) {
+                return@synchronized emptyList<JSObject>()
+            }
+            plugin = current
             suppressedEvents.remove(event)
             val activatedEvents =
                 pluginActivatedEvents.getOrPut(current) { mutableSetOf() }
@@ -103,7 +148,8 @@ internal object MobilePushRuntime {
     fun deactivate(event: String, current: MobilePushPlugin) {
         // Ignore teardown calls from a previously replaced plugin instance so
         // they cannot suppress or discard events queued for the new Activity.
-        if (plugin !== current) return
+        if (current in retiredPlugins) return
+        if (plugin != null && plugin !== current) return
         // Suppress this event across detach and Activity recreation until a
         // subsequent session explicitly activates it again.
         pluginActivatedEvents[current]?.remove(event)

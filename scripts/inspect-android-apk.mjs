@@ -279,6 +279,7 @@ export async function inspectAndroidApk({
   readelf = "readelf",
   allowDebuggable = false,
   requireSigned = false,
+  expectedAbi,
   run = processClient,
   projectDir = appDir,
 }) {
@@ -494,6 +495,11 @@ export async function inspectAndroidApk({
     report.issues.push("Duplicate native archive entries");
   }
   const abis = [...new Set(libraries.map((name) => name.split("/")[1]))];
+  if (expectedAbi && !abis.includes(expectedAbi)) {
+    report.issues.push(
+      `APK does not include requested ABI ${expectedAbi} (found: ${abis.join(", ") || "none"})`,
+    );
+  }
   for (const abi of abis) {
     if (!libraries.includes(`lib/${abi}/${appLibrary}`)) {
       report.issues.push(`App native library is missing for ${abi}`);
@@ -596,11 +602,16 @@ export async function main(args = process.argv.slice(2)) {
     } else if (flag === "--allow-debuggable") {
       options.allowDebuggable = true;
     } else if (
-      ["--build-tools", "--readelf"].includes(flag) &&
+      ["--build-tools", "--readelf", "--expected-abi"].includes(flag) &&
       args.length
     ) {
-      options[flag === "--build-tools" ? "buildTools" : "readelf"] =
-        args.shift();
+      const key =
+        flag === "--build-tools"
+          ? "buildTools"
+          : flag === "--readelf"
+            ? "readelf"
+            : "expectedAbi";
+      options[key] = args.shift();
     } else {
       throw new Error(`Unknown or incomplete argument: ${flag}`);
     }

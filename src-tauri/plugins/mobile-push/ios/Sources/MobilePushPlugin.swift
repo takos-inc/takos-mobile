@@ -110,6 +110,10 @@ private final class PushNotificationCenterDelegate: NSObject,
     ) {
         if notification.request.trigger?.isKind(
             of: UNPushNotificationTrigger.self) == true {
+            if MobilePushPlugin.instance?.isSessionPushSuppressed() == true {
+                completionHandler([])
+                return
+            }
             MobilePushPlugin.instance?.publishNotification(
                 event: notificationReceivedEvent,
                 content: notification.request.content)
@@ -173,6 +177,7 @@ public final class MobilePushPlugin: Plugin {
 
     private let stateLock = NSLock()
     private var activatedEvents: Set<String> = []
+    private var suppressedEvents: Set<String> = []
     private var pendingEvents: [String: [JSObject]] = [:]
     private var currentToken: String?
     private var pendingTokenInvokes: [Invoke] = []
@@ -232,7 +237,11 @@ public final class MobilePushPlugin: Plugin {
             self.currentToken = nil
             pending = self.pendingTokenInvokes
             self.pendingTokenInvokes.removeAll()
-            self.pendingEvents.removeValue(forKey: tokenRefreshEvent)
+            // Explicitly clear and suppress all session-scoped pending events
+            // on sign-out even if JS listeners were never activated yet.
+            self.pendingEvents.removeAll()
+            self.activatedEvents.removeAll()
+            self.suppressedEvents.formUnion(allowedEvents)
             self.stateLock.unlock()
             UIApplication.shared.unregisterForRemoteNotifications()
             for pendingInvoke in pending {
@@ -250,6 +259,7 @@ public final class MobilePushPlugin: Plugin {
         }
         let pending: [JSObject]
         stateLock.lock()
+        suppressedEvents.remove(request.event)
         activatedEvents.insert(request.event)
         pending = pendingEvents.removeValue(forKey: request.event) ?? []
         stateLock.unlock()
@@ -266,13 +276,21 @@ public final class MobilePushPlugin: Plugin {
             return
         }
         stateLock.lock()
-        // Tauri's native listener registry is authoritative. Once JS has
-        // installed a listener for an event, never queue that event for a
-        // later account/session after the listener is removed.
-        activatedEvents.insert(request.event)
+        // Suppress this event after listener teardown so notifications from a
+        // signed-out session are dropped instead of being queued for the next
+        // account/session.
+        activatedEvents.remove(request.event)
+        suppressedEvents.insert(request.event)
         pendingEvents.removeValue(forKey: request.event)
         stateLock.unlock()
         invoke.resolve()
+    }
+
+    fileprivate func isSessionPushSuppressed() -> Bool {
+        stateLock.lock()
+        let suppressed = suppressedEvents.contains(notificationReceivedEvent)
+        stateLock.unlock()
+        return suppressed
     }
 
     fileprivate func didRegisterForRemoteNotifications(_ data: Data) {
@@ -375,8 +393,9 @@ public final class MobilePushPlugin: Plugin {
     private func publish(event: String, payload: JSObject) {
         let shouldTrigger: Bool
         stateLock.lock()
-        shouldTrigger = activatedEvents.contains(event)
-        if !shouldTrigger {
+        let isSuppressed = suppressedEvents.contains(event)
+        shouldTrigger = !isSuppressed && activatedEvents.contains(event)
+        if !isSuppressed && !shouldTrigger {
             var queue = pendingEvents[event] ?? []
             if event == tokenRefreshEvent { queue.removeAll() }
             if queue.count >= maximumPendingEvents {

@@ -4794,6 +4794,7 @@ dependencies = [
 name = "takos-mobile"
 version = "0.10.33"
 dependencies = [
+ "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-barcode-scanner",

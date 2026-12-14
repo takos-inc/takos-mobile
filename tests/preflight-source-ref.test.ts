@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 
 import {
   buildMobilePreflightSourceRefStatus,
@@ -72,5 +73,68 @@ test("mobile preflight source status exposes one repo-owned pending blocker", ()
         ],
       },
     ],
+  });
+});
+
+test("CI and native preflight workflows pin and check out the same mobile-kit commit", () => {
+  type WorkflowDoc = {
+    env?: Record<string, string>;
+    jobs?: Record<
+      string,
+      { steps?: Array<{ uses?: string; with?: Record<string, unknown> }> }
+    >;
+  };
+  const parseYaml = (source: string) =>
+    (Bun as unknown as { YAML: { parse(text: string): WorkflowDoc } }).YAML.parse(
+      source,
+    );
+  const readWorkflow = (name: string) => {
+    const raw = readFileSync(
+      new URL(`../.github/workflows/${name}`, import.meta.url),
+      "utf8",
+    );
+    return { raw, doc: parseYaml(raw) };
+  };
+
+  const expectedKitRef = "5f178a47d0cf97c5e47f88fb2620dbc8b82e87f2";
+  const expectedTakosRef = "d88bf3978b1ec883aa2f72c85cc3fc479a311266";
+  const ci = readWorkflow("ci.yml");
+  const mobileNative = readWorkflow("mobile-native-preflight.yml");
+  const nativePreflight = readWorkflow("native-preflight.yml");
+
+  expect(ci.doc.env?.MOBILE_KIT_SOURCE_REF).toBe(expectedKitRef);
+  expect(
+    extractPinnedMobileKitSourceRef(
+      `MOBILE_KIT_SOURCE_REF: ${mobileNative.doc.env?.MOBILE_KIT_SOURCE_REF ?? ""}`,
+    ),
+  ).toBe(expectedKitRef);
+  expect(nativePreflight.doc.env?.MOBILE_KIT_SOURCE_REF).toBe(expectedKitRef);
+  expect(nativePreflight.doc.env?.TAKOS_SOURCE_REF).toBe(expectedTakosRef);
+
+  const findCheckout = (doc: WorkflowDoc, jobId: string, repository: string) =>
+    doc.jobs?.[jobId]?.steps?.find(
+      (step) =>
+        step.uses?.startsWith("actions/checkout@") &&
+        step.with?.repository === repository,
+    );
+
+  expect(findCheckout(ci.doc, "quality", "tako0614/mobile-kit")?.with).toMatchObject({
+    ref: "${{ env.MOBILE_KIT_SOURCE_REF }}",
+    path: "mobile-kit",
+    "persist-credentials": false,
+  });
+  expect(
+    findCheckout(nativePreflight.doc, "preflight", "tako0614/mobile-kit")?.with,
+  ).toMatchObject({
+    ref: "${{ env.MOBILE_KIT_SOURCE_REF }}",
+    path: "mobile-kit",
+    "persist-credentials": false,
+  });
+  expect(
+    findCheckout(nativePreflight.doc, "preflight", "takos-inc/takos")?.with,
+  ).toMatchObject({
+    ref: "${{ env.TAKOS_SOURCE_REF }}",
+    path: "takos",
+    "persist-credentials": false,
   });
 });

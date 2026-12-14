@@ -94,28 +94,46 @@ async function addActivatedListener<
 
   let listenerUnregistered = false;
   let eventDeactivated = false;
+  let inFlightUnregister: Promise<void> | undefined;
   return {
     async unregister() {
       active = false;
-      let firstError: unknown;
-      if (!listenerUnregistered) {
-        try {
-          await unregisterListenerWithRetry(listener);
-          listenerUnregistered = true;
-        } catch (error) {
-          firstError = error;
-        }
+      if (listenerUnregistered && eventDeactivated) {
+        return;
       }
-      if (!eventDeactivated) {
-        try {
-          await deactivateEventWithRetry(adapters, event);
-          eventDeactivated = true;
-        } catch (error) {
-          if (firstError === undefined) firstError = error;
-        }
+      if (inFlightUnregister) {
+        await inFlightUnregister;
+        return;
       }
-      if (firstError !== undefined) {
-        throw firstError;
+      const attempt = (async () => {
+        let firstError: unknown;
+        if (!listenerUnregistered) {
+          try {
+            await unregisterListenerWithRetry(listener);
+            listenerUnregistered = true;
+          } catch (error) {
+            firstError = error;
+          }
+        }
+        if (!eventDeactivated) {
+          try {
+            await deactivateEventWithRetry(adapters, event);
+            eventDeactivated = true;
+          } catch (error) {
+            if (firstError === undefined) firstError = error;
+          }
+        }
+        if (firstError !== undefined) {
+          throw firstError;
+        }
+      })();
+      inFlightUnregister = attempt;
+      try {
+        await attempt;
+      } finally {
+        if (inFlightUnregister === attempt) {
+          inFlightUnregister = undefined;
+        }
       }
     },
   };

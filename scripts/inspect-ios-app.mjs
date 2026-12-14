@@ -58,13 +58,13 @@ export function inspectOpaqueRgbPng(bytes) {
 }
 
 export function compareSemverMinimum(actual, minimum) {
-  const left = String(actual)
-    .split(".")
-    .map((part) => Number.parseInt(part, 10));
-  const right = String(minimum)
-    .split(".")
-    .map((part) => Number.parseInt(part, 10));
-  if (left.some(Number.isNaN) || right.some(Number.isNaN)) return false;
+  const actualStr = String(actual).trim();
+  const minimumStr = String(minimum).trim();
+  if (!/^\d+(?:\.\d+)*$/u.test(actualStr) || !/^\d+(?:\.\d+)*$/u.test(minimumStr)) {
+    return false;
+  }
+  const left = actualStr.split(".").map((part) => Number.parseInt(part, 10));
+  const right = minimumStr.split(".").map((part) => Number.parseInt(part, 10));
   const maxLen = Math.max(left.length, right.length);
   for (let index = 0; index < maxLen; index += 1) {
     const a = left[index] ?? 0;
@@ -203,20 +203,69 @@ export function inspectIosApp({
     expectedApnsEnv,
   });
 
+  let executableArchitectures;
   if (typeof plist.CFBundleExecutable === "string" && plist.CFBundleExecutable) {
     const execPath = path.join(resolvedApp, plist.CFBundleExecutable);
     if (!existsSync(execPath) || !statSync(execPath).isFile()) {
       issues.push(`App executable is missing inside bundle: ${execPath}`);
+    } else if (process.platform === "darwin") {
+      const lipo = spawnSync("lipo", ["-info", execPath], {
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+      if (lipo.status !== 0) {
+        issues.push(
+          `App executable is not a valid Mach-O binary (${(lipo.stderr ?? "").trim()})`,
+        );
+      } else {
+        executableArchitectures = (lipo.stdout ?? "").trim();
+      }
     }
   }
 
   // Verify compiled asset catalog or AppIcon PNGs exist inside .app.
-  const hasAssetsCar = existsSync(path.join(resolvedApp, "Assets.car"));
+  const assetsCarPath = path.join(resolvedApp, "Assets.car");
+  const hasAssetsCar = existsSync(assetsCarPath);
   const bundledAppIcons = readdirSync(resolvedApp)
     .filter((name) => /^AppIcon.*\.png$/iu.test(name))
     .map((name) => path.join(resolvedApp, name));
   if (!hasAssetsCar && bundledAppIcons.length === 0) {
     issues.push("iOS .app bundle contains neither Assets.car nor AppIcon PNGs");
+  }
+  if (hasAssetsCar && process.platform === "darwin") {
+    const assetutil = spawnSync(
+      "xcrun",
+      ["assetutil", "--info", assetsCarPath],
+      {
+        encoding: "utf8",
+        maxBuffer: 16 * 1024 * 1024,
+        timeout: 30_000,
+      },
+    );
+    if (assetutil.status !== 0) {
+      issues.push(
+        `xcrun assetutil failed inspecting Assets.car (${(assetutil.stderr ?? "").trim()})`,
+      );
+    } else {
+      try {
+        const entries = JSON.parse(assetutil.stdout ?? "[]");
+        const hasCompiledAppIcon =
+          Array.isArray(entries) &&
+          entries.some(
+            (entry) =>
+              entry &&
+              typeof entry === "object" &&
+              (entry.Name === "AppIcon" ||
+                (typeof entry.RenditionName === "string" &&
+                  entry.RenditionName.startsWith("AppIcon"))),
+          );
+        if (!hasCompiledAppIcon) {
+          issues.push("Compiled Assets.car does not contain AppIcon assets");
+        }
+      } catch {
+        issues.push("xcrun assetutil returned unreadable JSON for Assets.car");
+      }
+    }
   }
 
   // Verify generated AppIcon.appiconset PNGs are opaque RGB (colorType=2, no tRNS).
@@ -277,6 +326,7 @@ export function inspectIosApp({
       version: plist.CFBundleShortVersionString,
       minimumOsVersion: plist.MinimumOSVersion,
       apnsEnvironment: plist.TakosApnsEnvironment,
+      ...(executableArchitectures ? { executableArchitectures } : {}),
       hasAssetsCar,
       iconsetPngCount: iconsetPngs.length,
       bundledAppIconCount: bundledAppIcons.length,

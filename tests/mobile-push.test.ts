@@ -215,6 +215,39 @@ test("Takos native push retries deactivate independently when listener already u
   expect(deactivateCalls).toBe(3);
 });
 
+test("Takos native push deduplicates concurrent unregister() calls", async () => {
+  let unlistenCalls = 0;
+  let deactivateCalls = 0;
+  let releaseUnlisten!: () => void;
+  const module = createTakosMobilePushPluginModule({
+    invoke: (async (command: string) => {
+      if (command === "plugin:mobile-push|deactivate_event") {
+        deactivateCalls += 1;
+      }
+    }) as typeof invoke,
+    addPluginListener: (async () => ({
+      plugin: "mobile-push",
+      event: "notification-tapped",
+      channelId: 1,
+      async unregister() {
+        unlistenCalls += 1;
+        await new Promise<void>((resolve) => {
+          releaseUnlisten = resolve;
+        });
+      },
+    } as PluginListener)) as typeof addPluginListener,
+  });
+
+  const subscription = await module.onNotificationTapped!(() => undefined);
+  const first = subscription.unregister();
+  const second = subscription.unregister();
+  releaseUnlisten();
+  await Promise.all([first, second]);
+
+  expect(unlistenCalls).toBe(1);
+  expect(deactivateCalls).toBe(1);
+});
+
 test("iOS native push uses public-API APNs environment and foreground presentation without SecTask", () => {
   const source = readFileSync(
     new URL(
@@ -260,9 +293,10 @@ test("iOS native push uses public-API APNs environment and foreground presentati
   expect(willPresentMatch).not.toBeNull();
   const willPresentBody = willPresentMatch![0];
   expect(willPresentBody).toContain("UNPushNotificationTrigger.self");
-  expect(willPresentBody.indexOf("[.banner, .list, .sound, .badge]")).toBeLessThan(
-    willPresentBody.indexOf("forwardedDelegate"),
-  );
+  const bannerIdx = willPresentBody.indexOf("[.banner, .list, .sound, .badge]");
+  const forwardIdx = willPresentBody.indexOf("forwardedDelegate");
+  expect(bannerIdx).toBeGreaterThanOrEqual(0);
+  expect(forwardIdx).toBeGreaterThan(bannerIdx);
 });
 
 test("Android mobile-push plugin declares appcompat, Firebase BoM 34.19.0, and guards uninitialized Firebase", () => {
@@ -297,35 +331,41 @@ test("Android mobile-push plugin declares appcompat, Firebase BoM 34.19.0, and g
   // IllegalStateException before posting timeouts in getToken() and unregister().
   expect(plugin).toContain("FirebaseApp.getApps(activity).isNotEmpty()");
   expect(plugin).toContain("catch (_: IllegalStateException)");
-  const getTokenBody = plugin.slice(
-    plugin.indexOf("fun getToken("),
-    plugin.indexOf("fun unregister("),
-  );
-  expect(getTokenBody.indexOf("isFirebaseInitialized()")).toBeGreaterThan(-1);
-  expect(getTokenBody.indexOf("isFirebaseInitialized()")).toBeLessThan(
-    getTokenBody.indexOf("handler.postDelayed"),
-  );
-  expect(getTokenBody.indexOf("catch (_: IllegalStateException)")).toBeLessThan(
-    getTokenBody.indexOf("handler.postDelayed"),
-  );
-  const unregisterBody = plugin.slice(
-    plugin.indexOf("fun unregister("),
-    plugin.indexOf("fun activateEvent("),
-  );
-  expect(unregisterBody.indexOf("isFirebaseInitialized()")).toBeGreaterThan(-1);
-  expect(unregisterBody.indexOf("isFirebaseInitialized()")).toBeLessThan(
-    unregisterBody.indexOf("handler.postDelayed"),
-  );
-  expect(
-    unregisterBody.indexOf("catch (_: IllegalStateException)"),
-  ).toBeLessThan(unregisterBody.indexOf("handler.postDelayed"));
+  const getTokenStart = plugin.indexOf("fun getToken(");
+  const unregisterStart = plugin.indexOf("fun unregister(");
+  const activateStart = plugin.indexOf("fun activateEvent(");
+  expect(getTokenStart).toBeGreaterThanOrEqual(0);
+  expect(unregisterStart).toBeGreaterThan(getTokenStart);
+  expect(activateStart).toBeGreaterThan(unregisterStart);
 
-  // P1-08: listener activation tracked per MobilePushPlugin instance so
-  // recreated Activities queue launch notification taps while sign-out
-  // suppression stays intact.
+  const getTokenBody = plugin.slice(getTokenStart, unregisterStart);
+  const getTokenInitIdx = getTokenBody.indexOf("isFirebaseInitialized()");
+  const getTokenCatchIdx = getTokenBody.indexOf("catch (_: IllegalStateException)");
+  const getTokenTimeoutIdx = getTokenBody.indexOf("handler.postDelayed");
+  expect(getTokenInitIdx).toBeGreaterThanOrEqual(0);
+  expect(getTokenCatchIdx).toBeGreaterThanOrEqual(0);
+  expect(getTokenTimeoutIdx).toBeGreaterThan(getTokenInitIdx);
+  expect(getTokenTimeoutIdx).toBeGreaterThan(getTokenCatchIdx);
+  expect(getTokenBody).toContain("disableFailedRegistration(generation");
+
+  const unregisterBody = plugin.slice(unregisterStart, activateStart);
+  const unregInitIdx = unregisterBody.indexOf("isFirebaseInitialized()");
+  const unregCatchIdx = unregisterBody.indexOf("catch (_: IllegalStateException)");
+  const unregTimeoutIdx = unregisterBody.indexOf("handler.postDelayed");
+  expect(unregInitIdx).toBeGreaterThanOrEqual(0);
+  expect(unregCatchIdx).toBeGreaterThanOrEqual(0);
+  expect(unregTimeoutIdx).toBeGreaterThan(unregInitIdx);
+  expect(unregTimeoutIdx).toBeGreaterThan(unregCatchIdx);
+
+  // P1-08 & sign-out/recreation invariants: listener activation tracked per
+  // MobilePushPlugin instance, sign-out suppression survives Activity
+  // recreation, and obsolete plugin instances cannot reclaim dispatch.
   expect(runtime).toContain("WeakHashMap<MobilePushPlugin, MutableSet<String>>");
+  expect(runtime).toContain("private val suppressedEvents = mutableSetOf<String>()");
+  expect(runtime).not.toContain("suppressedEvents.clear()");
   expect(runtime).toContain("fun deactivate(event: String, current: MobilePushPlugin)");
   expect(runtime).toContain("if (plugin !== current) return");
+  expect(runtime).toContain("return@synchronized emptyList<JSObject>()");
   expect(plugin).toContain("MobilePushRuntime.deactivate(event, this)");
 });
 

@@ -16,7 +16,7 @@ export const REQUIRED_MOBILE_KIT_PATHS = Object.freeze([
 
 export function extractPinnedMobileKitSourceRef(workflowSource) {
   const match = workflowSource.match(
-    /^[ \t]*MOBILE_KIT_SOURCE_REF:[ \t]*(?:(?<outerQuote>["']?)\$\{\{[ \t]*inputs\.[^\n]*\|\|[ \t]*(?<exprQuote>["'])(?<exprSha>[0-9a-f]{40})\k<exprQuote>[ \t]*\}\}\k<outerQuote>|(?<bareQuote>["']?)(?<bareSha>[0-9a-f]{40})\k<bareQuote>)[ \t]*(?:#[^\n]*)?$/mu,
+    /^[ \t]*MOBILE_KIT_SOURCE_REF:[ \t]*(?:(?<outerQuote>["']?)\$\{\{[ \t]*inputs\.[A-Za-z0-9_]+[ \t]*\|\|[ \t]*(?<exprQuote>["'])(?<exprSha>[0-9a-f]{40})\k<exprQuote>[ \t]*\}\}\k<outerQuote>|(?<bareQuote>["']?)(?<bareSha>[0-9a-f]{40})\k<bareQuote>)[ \t]*(?:#[^\n]*)?$/mu,
   );
   return match?.groups?.exprSha ?? match?.groups?.bareSha ?? null;
 }

@@ -32,6 +32,8 @@ import {
   hasWorkspaceScopeChanged,
   mergeThreadMessages,
   NEW_CHAT_THREAD_VALUE,
+  pruneConfirmedLocalMessages,
+  pruneResolvedNotificationReadStates,
   reconcileInitialNotifications,
   resolveChatRetryProgress,
   resolveQuickChatSelectedThreadId,
@@ -149,6 +151,8 @@ test("P1-T2 createTakosMobileChatMessage persists stage progress so 503 run retr
       threadId: "thread-new",
       messageId: "msg-1",
       messageSent: true,
+      locale: "en",
+      model: "gpt-5.5",
     });
     savedRetry = {
       targetThreadId: undefined,
@@ -188,7 +192,12 @@ test("P1-T2 createTakosMobileChatMessage persists stage progress so 503 run retr
   // Editing the draft after a sent message clears messageSent/messageId while
   // preserving the newly created threadId so edited text posts once to it.
   const edited = updateChatRetryOnDraftEdit(savedRetry, "Deploy release v2");
-  expect(edited?.progress).toEqual({ spaceId: "me", threadId: "thread-new" });
+  expect(edited?.progress).toEqual({
+    spaceId: "me",
+    threadId: "thread-new",
+    locale: "en",
+    model: "gpt-5.5",
+  });
 });
 
 test("P1-T3 workspace scope change ignores initial home load and same-workspace refreshes, resetting only on real workspace/account change", () => {
@@ -682,4 +691,111 @@ test("P2-8 notifications pagination uses raw page size even when malformed rows 
     before: "2026-06-30T09:59:00.000Z",
     beforeId: "n-2",
   });
+});
+
+test("QuickChat preserves newly created pending threadId until refreshHome loads it", () => {
+  const existing = [{ id: "thread-1" }];
+  // Newly created thread-2 is not yet in existing; pendingCreatedThreadId keeps it selected.
+  expect(
+    resolveQuickChatSelectedThreadId("thread-2", existing, "thread-2"),
+  ).toBe("thread-2");
+  // Once refreshHome returns thread-2, clearing pendingCreatedThreadId still keeps it selected.
+  expect(
+    resolveQuickChatSelectedThreadId(
+      "thread-2",
+      [{ id: "thread-2" }, { id: "thread-1" }],
+      undefined,
+    ),
+  ).toBe("thread-2");
+  // A truly removed non-pending thread still falls back to NEW_CHAT_THREAD_VALUE.
+  expect(resolveQuickChatSelectedThreadId("thread-gone", existing)).toBe(
+    NEW_CHAT_THREAD_VALUE,
+  );
+});
+
+test("NotificationSettingsCoordinator blocks GET started during an in-flight PATCH from overwriting PATCH result", async () => {
+  let resolvePatch!: (value: { readonly mutedUntil?: string }) => void;
+  let resolveGet!: (value: TakosMobileNotificationSettings) => void;
+  const coordinator = createNotificationSettingsCoordinator(
+    {
+      loadSettings: () =>
+        new Promise<TakosMobileNotificationSettings>((resolve) => {
+          resolveGet = resolve;
+        }),
+      updatePreference: async () => emptyPreferences(),
+      setMutedUntil: () =>
+        new Promise<{ readonly mutedUntil?: string }>((resolve) => {
+          resolvePatch = resolve;
+        }),
+    },
+    () => undefined,
+  );
+
+  // PATCH starts first and stays in flight.
+  const patchPromise = coordinator.setMutedUntil("2026-08-01T00:00:00.000Z");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  // GET starts WHILE PATCH is already in flight (after PATCH started!).
+  const getPromise = coordinator.refresh();
+
+  // PATCH finishes first with new mutedUntil.
+  resolvePatch({ mutedUntil: "2026-08-01T00:00:00.000Z" });
+  await patchPromise;
+  expect(coordinator.getState().mutedUntil).toBe("2026-08-01T00:00:00.000Z");
+
+  // Stale GET (taken before PATCH committed) resolves afterward — must NOT revert mutedUntil!
+  resolveGet({
+    preferences: emptyPreferences(),
+    pushSupportedTypes: ["run.completed"],
+    mutedUntil: undefined,
+  });
+  await getPromise;
+  expect(coordinator.getState().mutedUntil).toBe("2026-08-01T00:00:00.000Z");
+  expect(coordinator.getState().preferences).toBeDefined();
+});
+
+test("full transcript preserves leading indentation and trailing newlines and retires confirmed local messages", async () => {
+  const indented = "    code()\n  nested()\n";
+  const page = await loadTakosMobileThreadTranscript({
+    session,
+    threadId: "thread-1",
+    fetch: async () =>
+      json({
+        messages: [
+          {
+            id: "msg-indent",
+            role: "assistant",
+            sequence: 1,
+            content: indented,
+          },
+        ],
+        total: 1,
+        limit: 20,
+        offset: 0,
+      }),
+  });
+  expect(page.messages[0].text).toBe(indented);
+
+  const local = [
+    createLocalUserMessage({ messageId: "msg-indent", text: "confirmed" }),
+    createLocalUserMessage({ messageId: "msg-pending", text: "still local" }),
+  ];
+  const remaining = pruneConfirmedLocalMessages(local, page.messages);
+  expect(remaining.map((m) => m.id)).toEqual(["msg-pending"]);
+
+  const prunedRead = pruneResolvedNotificationReadStates(
+    {
+      "n-1": { unread: true, error: "500" },
+      "n-2": { unread: true, loading: true },
+      "n-3": { unread: true, error: "still unread" },
+    },
+    [
+      { id: "n-1", title: "One", routePath: "/notifications", unread: false },
+      { id: "n-2", title: "Two", routePath: "/notifications", unread: false },
+      { id: "n-3", title: "Three", routePath: "/notifications", unread: true },
+    ],
+  );
+  expect(prunedRead["n-1"]).toBeUndefined();
+  expect(prunedRead["n-2"]?.loading).toBe(true);
+  expect(prunedRead["n-3"]?.error).toBe("still unread");
 });

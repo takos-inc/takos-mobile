@@ -113,12 +113,14 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
                 return@addOnCompleteListener
             }
             if (!registration.isSuccessful) {
+                disableFailedRegistration(generation, unregisterOnDevice = false)
                 settleUnavailableRegistration(invoke, completed, handler, timeout)
                 return@addOnCompleteListener
             }
             val installationTask = try {
                 FirebaseInstallations.getInstance().id
             } catch (_: IllegalStateException) {
+                disableFailedRegistration(generation, unregisterOnDevice = true)
                 settleUnavailableRegistration(invoke, completed, handler, timeout)
                 return@addOnCompleteListener
             }
@@ -129,6 +131,7 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
                     return@addOnCompleteListener
                 }
                 if (!installation.isSuccessful) {
+                    disableFailedRegistration(generation, unregisterOnDevice = true)
                     settleUnavailableRegistration(invoke, completed, handler, timeout)
                     return@addOnCompleteListener
                 }
@@ -138,6 +141,7 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
                     installationId.length > MAX_INSTALLATION_ID_LENGTH ||
                     installationId.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7f }
                 ) {
+                    disableFailedRegistration(generation, unregisterOnDevice = true)
                     settleUnavailableRegistration(invoke, completed, handler, timeout)
                     return@addOnCompleteListener
                 }
@@ -238,11 +242,34 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
     private fun isFirebaseInitialized(): Boolean =
         FirebaseApp.getApps(activity).isNotEmpty()
 
+    private fun disableFailedRegistration(
+        generation: Long,
+        unregisterOnDevice: Boolean,
+    ) {
+        if (!MobilePushRuntime.isRegistrationCurrent(generation)) return
+        MobilePushRuntime.disableRegistration()
+        if (unregisterOnDevice) {
+            ensureUnregisteredWhenInactive()
+        }
+    }
+
     private fun ensureUnregisteredWhenInactive() {
         if (!MobilePushRuntime.acceptsRegistrationEvents()) {
+            val inactiveGeneration = MobilePushRuntime.currentRegistrationGeneration()
             try {
                 if (isFirebaseInitialized()) {
                     FirebaseMessaging.getInstance().unregister()
+                        .addOnCompleteListener {
+                            if (MobilePushRuntime.shouldRestoreAfterUnregister(inactiveGeneration)) {
+                                try {
+                                    if (isFirebaseInitialized()) {
+                                        FirebaseMessaging.getInstance().register()
+                                    }
+                                } catch (_: IllegalStateException) {
+                                    // Firebase is not initialized in this build.
+                                }
+                            }
+                        }
                 }
             } catch (_: IllegalStateException) {
                 // Firebase is not initialized in this build.

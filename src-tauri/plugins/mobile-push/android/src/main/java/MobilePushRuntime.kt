@@ -12,10 +12,11 @@ private const val MAX_PENDING_EVENTS = 32
 internal object MobilePushRuntime {
     // Track listener activation per MobilePushPlugin instance so Activity
     // recreation queues launch notification taps until the replacement WebView
-    // activates its listener, while keeping sign-out suppression intact.
+    // activates its listener, while preserving explicit sign-out suppression
+    // across Activity recreation until a new session calls activate().
     private val pluginActivatedEvents =
         WeakHashMap<MobilePushPlugin, MutableSet<String>>()
-    private val suppressedWhileDetached = mutableSetOf<String>()
+    private val suppressedEvents = mutableSetOf<String>()
     private val pendingEvents = mutableMapOf<String, ArrayDeque<JSObject>>()
     private var plugin: MobilePushPlugin? = null
     private var registrationEnabled = false
@@ -37,6 +38,9 @@ internal object MobilePushRuntime {
     }
 
     @Synchronized
+    fun currentRegistrationGeneration(): Long = registrationGeneration
+
+    @Synchronized
     fun isRegistrationCurrent(generation: Long): Boolean =
         registrationEnabled && registrationGeneration == generation
 
@@ -52,7 +56,6 @@ internal object MobilePushRuntime {
         if (plugin !== next) {
             plugin = next
             pluginActivatedEvents.getOrPut(next) { mutableSetOf() }
-            suppressedWhileDetached.clear()
         }
     }
 
@@ -64,15 +67,17 @@ internal object MobilePushRuntime {
 
     fun publish(event: String, payload: JSObject) {
         val target = synchronized(this) {
-            val current = plugin
-            val activatedEvents = current?.let { pluginActivatedEvents[it] }
-            if (activatedEvents != null && event in activatedEvents) {
-                current
-            } else if (current == null && event in suppressedWhileDetached) {
+            if (event in suppressedEvents) {
                 null
             } else {
-                enqueue(event, payload)
-                null
+                val current = plugin
+                val activatedEvents = current?.let { pluginActivatedEvents[it] }
+                if (activatedEvents != null && event in activatedEvents) {
+                    current
+                } else {
+                    enqueue(event, payload)
+                    null
+                }
             }
         }
         target?.emit(event, payload)
@@ -80,10 +85,12 @@ internal object MobilePushRuntime {
 
     fun activate(event: String, current: MobilePushPlugin) {
         val pending = synchronized(this) {
+            // Ignore late activation calls from a replaced or detached plugin
+            // instance so an obsolete Activity cannot reclaim event dispatch.
             if (plugin !== current) {
-                plugin = current
+                return@synchronized emptyList<JSObject>()
             }
-            suppressedWhileDetached.remove(event)
+            suppressedEvents.remove(event)
             val activatedEvents =
                 pluginActivatedEvents.getOrPut(current) { mutableSetOf() }
             activatedEvents.add(event)
@@ -97,14 +104,10 @@ internal object MobilePushRuntime {
         // Ignore teardown calls from a previously replaced plugin instance so
         // they cannot suppress or discard events queued for the new Activity.
         if (plugin !== current) return
-        // Tauri's listener registry is authoritative. Keep this event behind
-        // the activation barrier for this plugin instance so events from a
-        // signed-out session are dropped instead of being flushed into the
-        // next session.
-        val activatedEvents =
-            pluginActivatedEvents.getOrPut(current) { mutableSetOf() }
-        activatedEvents.add(event)
-        suppressedWhileDetached.add(event)
+        // Suppress this event across detach and Activity recreation until a
+        // subsequent session explicitly activates it again.
+        pluginActivatedEvents[current]?.remove(event)
+        suppressedEvents.add(event)
         pendingEvents.remove(event)
     }
 

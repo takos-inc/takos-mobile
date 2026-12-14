@@ -360,7 +360,7 @@
 .notification-preview-open:focus-visible,
 .agent-task-open:focus-visible,
 .memory-preview-open:focus-visible {
-  outline: 3px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  outline: 3px solid var(--accent);
   outline-offset: 3px;
 }
 
@@ -496,7 +496,7 @@
 }
 
 .inline-chat-reply-form textarea:focus-visible {
-  outline: 3px solid color-mix(in srgb, var(--accent) 36%, transparent);
+  outline: 3px solid var(--accent);
   outline-offset: 2px;
 }
 

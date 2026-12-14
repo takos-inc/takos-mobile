@@ -68,11 +68,13 @@ export function hasWorkspaceScopeChanged(
  * Resolves QuickChatComposer's selected target while strictly separating:
  * - `undefined` (uninitialized): picks the first available thread once loaded.
  * - `"__new__"` (explicit "New chat"): preserved across thread list refreshes.
+ * - `pendingCreatedThreadId`: preserved while waiting for `refreshHome()` to include it.
  * - specific thread id: preserved while present; falls back to `"__new__"` if removed.
  */
 export function resolveQuickChatSelectedThreadId(
   current: string | undefined,
   threads: readonly { readonly id: string }[],
+  pendingCreatedThreadId?: string,
   newThreadValue = NEW_CHAT_THREAD_VALUE,
 ): string | undefined {
   if (current === undefined) {
@@ -80,6 +82,9 @@ export function resolveQuickChatSelectedThreadId(
   }
   if (current === newThreadValue) {
     return newThreadValue;
+  }
+  if (pendingCreatedThreadId && current === pendingCreatedThreadId) {
+    return current;
   }
   if (threads.some((thread) => thread.id === current)) {
     return current;
@@ -121,6 +126,10 @@ export function updateChatRetryOnDraftEdit(
         progress: {
           spaceId: pending.progress.spaceId,
           threadId: pending.progress.threadId,
+          ...(pending.progress.locale
+            ? { locale: pending.progress.locale }
+            : {}),
+          ...(pending.progress.model ? { model: pending.progress.model } : {}),
         },
       };
     }
@@ -438,6 +447,7 @@ export function createNotificationSettingsCoordinator(
       try {
         const result = await adapters.setMutedUntil(mutedUntil);
         if (requestEpoch !== epoch) return;
+        muteVersion += 1;
         decrementSaving(savingKey);
         emit({
           ...state,
@@ -503,6 +513,7 @@ export function createNotificationSettingsCoordinator(
           enabled,
         });
         if (requestEpoch !== epoch) return;
+        prefsVersion += 1;
         decrementSaving(savingKey);
         emit({
           ...state,
@@ -618,4 +629,42 @@ export function computeSyncedUnreadMetric(
     return override.value;
   }
   return homeUnread;
+}
+
+export function pruneConfirmedLocalMessages(
+  local: readonly TakosMobileThreadMessagePreview[],
+  confirmed: readonly TakosMobileThreadMessagePreview[],
+): readonly TakosMobileThreadMessagePreview[] {
+  if (local.length === 0 || confirmed.length === 0) return local;
+  const confirmedIds = new Set(
+    confirmed
+      .map((message) => message.id)
+      .filter((id): id is string => typeof id === "string" && id.length > 0),
+  );
+  if (confirmedIds.size === 0) return local;
+  const remaining = local.filter(
+    (message) => !message.id || !confirmedIds.has(message.id),
+  );
+  return remaining.length === local.length ? local : remaining;
+}
+
+export function pruneResolvedNotificationReadStates(
+  previous: Readonly<Record<string, NotificationReadState>>,
+  freshNotifications: readonly TakosMobileNotificationPreview[],
+): Record<string, NotificationReadState> {
+  const keys = Object.keys(previous);
+  if (keys.length === 0) return previous as Record<string, NotificationReadState>;
+  const freshById = new Map(freshNotifications.map((item) => [item.id, item]));
+  let changed = false;
+  const next: Record<string, NotificationReadState> = {};
+  for (const key of keys) {
+    const entry = previous[key];
+    const fresh = freshById.get(key);
+    if (!entry.loading && fresh && !fresh.unread) {
+      changed = true;
+      continue;
+    }
+    next[key] = entry;
+  }
+  return changed ? next : (previous as Record<string, NotificationReadState>);
 }

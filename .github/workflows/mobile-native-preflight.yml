@@ -21,7 +21,7 @@ concurrency:
 env:
   BUN_INSTALL_CACHE_DIR: ${{ github.workspace }}/.bun-cache/takos-mobile
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
-  RUST_TOOLCHAIN: 1.93.1
+  RUST_TOOLCHAIN: 1.97.1
   MOBILE_KIT_SOURCE_REF: ${{ inputs.mobile_kit_source_ref || '310285d47cb1fe8cacb4e4be49e26281250fb9e8' }}
   TAKOS_SOURCE_REF: d88bf3978b1ec883aa2f72c85cc3fc479a311266
 
@@ -35,6 +35,15 @@ jobs:
         with:
           path: takos-mobile
           persist-credentials: false
+
+      - name: Validate pinned mobile-kit source ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "${MOBILE_KIT_SOURCE_REF}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "MOBILE_KIT_SOURCE_REF must be a 40-character lowercase hex SHA." >&2
+            exit 1
+          fi
 
       - name: Check out pinned public mobile-kit source (remote reachability proof)
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pinned: v6.0.2 (2026)
@@ -111,6 +120,15 @@ jobs:
         with:
           path: takos-mobile
           persist-credentials: false
+
+      - name: Validate pinned mobile-kit source ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "${MOBILE_KIT_SOURCE_REF}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "MOBILE_KIT_SOURCE_REF must be a 40-character lowercase hex SHA." >&2
+            exit 1
+          fi
 
       - name: Check out pinned public mobile-kit source (remote reachability proof)
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pinned: v6.0.2 (2026)
@@ -221,6 +239,15 @@ jobs:
         with:
           path: takos-mobile
           persist-credentials: false
+
+      - name: Validate pinned mobile-kit source ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "${MOBILE_KIT_SOURCE_REF}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "MOBILE_KIT_SOURCE_REF must be a 40-character lowercase hex SHA." >&2
+            exit 1
+          fi
 
       - name: Check out pinned public mobile-kit source (remote reachability proof)
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pinned: v6.0.2 (2026)

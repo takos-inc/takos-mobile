@@ -6,6 +6,7 @@ import {
   on,
   onCleanup,
   Show,
+  untrack,
 } from "solid-js";
 import {
   canSubmitMobileText,
@@ -97,6 +98,8 @@ import {
   hasWorkspaceScopeChanged,
   mergeThreadMessages,
   NEW_CHAT_THREAD_VALUE,
+  pruneConfirmedLocalMessages,
+  pruneResolvedNotificationReadStates,
   reconcileInitialNotifications,
   resolveChatRetryProgress,
   resolveQuickChatSelectedThreadId,
@@ -116,19 +119,18 @@ import "./styles.css";
 const APP_PREVIEW_LIMIT = 4;
 
 // Pre-render language init (moved out of index.html inline script to comply
-// with strict script-src 'self' CSP).
+// with strict script-src 'self' CSP). Match the rendered English mobile shell.
 if (typeof document !== "undefined" && document.documentElement) {
-  document.documentElement.lang = (globalThis.navigator?.language ?? "")
-    .toLowerCase()
-    .startsWith("ja")
-    ? "ja"
-    : "en";
+  document.documentElement.lang = "en";
 }
 
 const [activeAccountKeySignal, setActiveAccountKeySignal] = createSignal<
   string | undefined
 >();
 const [unreadMetricOverride, setUnreadMetricOverride] = createSignal<
+  UnreadMetricOverride | undefined
+>();
+const [appCountMetricOverride, setAppCountMetricOverride] = createSignal<
   UnreadMetricOverride | undefined
 >();
 const [homeRefreshGeneration, setHomeRefreshGeneration] = createSignal(0);
@@ -148,6 +150,13 @@ async function loadTrackedTakosMobileHome(
       ? undefined
       : current,
   );
+  setAppCountMetricOverride((current) =>
+    current &&
+    current.accountKey === accountKey &&
+    current.generation < startedGeneration
+      ? undefined
+      : current,
+  );
   return home;
 }
 
@@ -158,7 +167,13 @@ const workspaceMetrics = [
   },
   {
     label: "Apps",
-    value: (home) => home?.appCount,
+    value: (home) =>
+      computeSyncedUnreadMetric(
+        home?.appCount,
+        appCountMetricOverride(),
+        activeAccountKeySignal(),
+        homeRefreshGeneration(),
+      ),
   },
   {
     label: "Unread",
@@ -245,6 +260,9 @@ function TakosWorkspaceHome(props: {
   const [sectionOverrides, setSectionOverrides] = createSignal<SectionOverrides>(
     {},
   );
+  const [retainedChats, setRetainedChats] = createSignal<
+    SectionOverrides["chats"] | undefined
+  >(undefined);
   const [retryingSections, setRetryingSections] = createSignal<
     Partial<Record<TakosMobileHomeSectionKey, boolean>>
   >({});
@@ -252,6 +270,7 @@ function TakosWorkspaceHome(props: {
     Partial<Record<TakosMobileHomeSectionKey, string>>
   >({});
   let previousScope: WorkspaceScopeIdentity | undefined;
+  let homeSnapshotVersion = 0;
 
   createEffect(() => {
     const nextScope = workspaceScopeFromContext(
@@ -262,9 +281,11 @@ function TakosWorkspaceHome(props: {
     if (hasWorkspaceScopeChanged(previousScope, nextScope)) {
       setWorkspaceEpoch((value) => value + 1);
       setSectionOverrides({});
+      setRetainedChats(undefined);
       setRetryingSections({});
       setSectionRetryErrors({});
       setUnreadMetricOverride(undefined);
+      setAppCountMetricOverride(undefined);
     }
     previousScope = {
       accountKey: nextScope.accountKey,
@@ -272,15 +293,24 @@ function TakosWorkspaceHome(props: {
     };
   });
 
-  // Clear section-level retry overrides whenever a fresh home snapshot arrives.
+  // Track home snapshot refreshes: advance version so stale section retries
+  // never overwrite a newer snapshot, and retain loaded chat lists across a
+  // transient chats-section 503 so in-progress reply drafts survive.
   createEffect(
     on(
       () => props.context.home,
-      () => {
+      (home) => {
+        homeSnapshotVersion += 1;
         setSectionOverrides({});
         setSectionRetryErrors({});
+        if (home && !home.sectionErrors?.chats) {
+          setRetainedChats({
+            threadList: home.threadList ?? [],
+            activeThreadCount: home.activeThreadCount,
+            recentThreads: home.recentThreads ?? [],
+          });
+        }
       },
-      { defer: true },
     ),
   );
 
@@ -288,14 +318,19 @@ function TakosWorkspaceHome(props: {
     const base = props.context.home;
     if (!base) return undefined;
     const overrides = sectionOverrides();
-    if (Object.keys(overrides).length === 0) return base;
+    const fallbackChats =
+      !overrides.chats && base.sectionErrors?.chats
+        ? retainedChats()
+        : undefined;
+    const effectiveChats = overrides.chats ?? fallbackChats;
+    if (!effectiveChats && Object.keys(overrides).length === 0) return base;
     return {
       ...base,
-      ...(overrides.chats
+      ...(effectiveChats
         ? {
-            threadList: overrides.chats.threadList,
-            activeThreadCount: overrides.chats.activeThreadCount,
-            recentThreads: overrides.chats.recentThreads,
+            threadList: effectiveChats.threadList,
+            activeThreadCount: effectiveChats.activeThreadCount,
+            recentThreads: effectiveChats.recentThreads,
           }
         : {}),
       ...(overrides.agentTasks ? { agentTasks: overrides.agentTasks } : {}),
@@ -325,6 +360,7 @@ function TakosWorkspaceHome(props: {
     const chatTarget = props.context.home?.chatTarget;
     if (!chatTarget || retryingSections()[section]) return;
     const startedEpoch = workspaceEpoch();
+    const startedSnapshotVersion = homeSnapshotVersion;
     setRetryingSections((previous) => ({ ...previous, [section]: true }));
     setSectionRetryErrors((previous) => {
       const next = { ...previous };
@@ -337,36 +373,70 @@ function TakosWorkspaceHome(props: {
           session: props.context.session,
           chatTarget,
         });
-        if (workspaceEpoch() !== startedEpoch) return;
+        if (
+          workspaceEpoch() !== startedEpoch ||
+          homeSnapshotVersion !== startedSnapshotVersion
+        ) {
+          return;
+        }
+        setRetainedChats(chats);
         setSectionOverrides((previous) => ({ ...previous, chats }));
       } else if (section === "agentTasks") {
         const agentTasks = await loadTakosMobileAgentTasksSection({
           session: props.context.session,
           spaceId: chatTarget.spaceId,
         });
-        if (workspaceEpoch() !== startedEpoch) return;
+        if (
+          workspaceEpoch() !== startedEpoch ||
+          homeSnapshotVersion !== startedSnapshotVersion
+        ) {
+          return;
+        }
         setSectionOverrides((previous) => ({ ...previous, agentTasks }));
       } else if (section === "memories") {
         const memories = await loadTakosMobileMemoriesSection({
           session: props.context.session,
           spaceId: chatTarget.spaceId,
         });
-        if (workspaceEpoch() !== startedEpoch) return;
+        if (
+          workspaceEpoch() !== startedEpoch ||
+          homeSnapshotVersion !== startedSnapshotVersion
+        ) {
+          return;
+        }
         setSectionOverrides((previous) => ({ ...previous, memories }));
       } else {
         const result = await loadTakosMobileCapsulesAndAppsSection({
           session: props.context.session,
           chatTarget,
         });
-        if (workspaceEpoch() !== startedEpoch) return;
+        if (
+          workspaceEpoch() !== startedEpoch ||
+          homeSnapshotVersion !== startedSnapshotVersion
+        ) {
+          return;
+        }
         setSectionOverrides((previous) => ({
           ...previous,
           capsules: result.capsules,
           apps: result.apps,
         }));
+        const accountKey = sessionAccountKey(props.context.session);
+        const generation = homeRefreshGeneration() + 1;
+        setHomeRefreshGeneration(generation);
+        setAppCountMetricOverride({
+          accountKey,
+          value: result.capsules.length,
+          generation,
+        });
       }
     } catch (error) {
-      if (workspaceEpoch() !== startedEpoch) return;
+      if (
+        workspaceEpoch() !== startedEpoch ||
+        homeSnapshotVersion !== startedSnapshotVersion
+      ) {
+        return;
+      }
       setSectionRetryErrors((previous) => ({
         ...previous,
         [section]: mobileErrorMessage(error, "Failed to reload section."),
@@ -1324,6 +1394,9 @@ function QuickChatComposer(props: {
   const [selectedThreadId, setSelectedThreadId] = createSignal<
     string | undefined
   >(undefined);
+  const [pendingCreatedThreadId, setPendingCreatedThreadId] = createSignal<
+    string | undefined
+  >(undefined);
   const [pendingRetry, setPendingRetry] = createSignal<
     PendingChatRetry | undefined
   >(undefined);
@@ -1347,6 +1420,8 @@ function QuickChatComposer(props: {
   const [runAction, setRunAction] = createSignal<"refresh" | "cancel">();
   const [watchingRun, setWatchingRun] = createSignal(false);
   let runEventPollInFlight = false;
+  let runActionGeneration = 0;
+  let chatTargetSelectRef: HTMLSelectElement | undefined;
   const availableThreads = () =>
     props.home?.threadList ?? props.home?.recentThreads ?? [];
   const selectedThread = () => {
@@ -1368,9 +1443,11 @@ function QuickChatComposer(props: {
     on(
       () => props.workspaceEpoch,
       () => {
+        runActionGeneration += 1;
         setDraft("");
         setDraftRevision((value) => value + 1);
         setSelectedThreadId(undefined);
+        setPendingCreatedThreadId(undefined);
         setPendingRetry(undefined);
         setStatus("");
         setSubmitting(false);
@@ -1390,10 +1467,31 @@ function QuickChatComposer(props: {
 
   createEffect(() => {
     const threads = availableThreads();
+    const pendingCreated = pendingCreatedThreadId();
+    if (
+      pendingCreated &&
+      threads.some((thread) => thread.id === pendingCreated)
+    ) {
+      setPendingCreatedThreadId(undefined);
+    }
     const current = selectedThreadId();
-    const resolved = resolveQuickChatSelectedThreadId(current, threads);
+    const resolved = resolveQuickChatSelectedThreadId(
+      current,
+      threads,
+      pendingCreated,
+    );
     if (resolved !== current) {
       setSelectedThreadId(resolved);
+    }
+  });
+
+  // Re-sync the native <select> value whenever <For> replaces option nodes on
+  // refreshHome(), so the visible selection always matches selectedThreadId().
+  createEffect(() => {
+    availableThreads();
+    const nextValue = selectedThreadId() ?? NEW_CHAT_THREAD_VALUE;
+    if (chatTargetSelectRef && chatTargetSelectRef.value !== nextValue) {
+      chatTargetSelectRef.value = nextValue;
     }
   });
 
@@ -1475,8 +1573,13 @@ function QuickChatComposer(props: {
       if (shouldClearDraftAfterSend(draftRevision(), submittedRevision)) {
         setDraft("");
       }
+      if (!availableThreads().some((thread) => thread.id === result.threadId)) {
+        setPendingCreatedThreadId(result.threadId);
+      }
       setSelectedThreadId(result.threadId);
       setLastThreadRoute(result.routePath);
+      runActionGeneration += 1;
+      setRunAction(undefined);
       if (result.runId) {
         setLastRun({
           id: result.runId,
@@ -1550,7 +1653,7 @@ function QuickChatComposer(props: {
       const result = await watchTakosMobileRunEventStream({
         session: props.session,
         runId,
-        lastEventId: runEventCursor(),
+        lastEventId: untrack(() => runEventCursor()),
         signal,
         onEvent: (event) => applyRunEvent(runId, event, startedEpoch),
       });
@@ -1637,8 +1740,12 @@ function QuickChatComposer(props: {
       setRunStatusMessage(`Run ${formatStatus(status)}.`);
     }
     if (isTakosMobileRunTerminalStatus(status)) {
-      await refreshAssistantPreviewFromThread(latestRun.threadId, startedEpoch);
-      if (props.workspaceEpoch === startedEpoch) {
+      await refreshAssistantPreviewFromThread(
+        latestRun.threadId,
+        runId,
+        startedEpoch,
+      );
+      if (props.workspaceEpoch === startedEpoch && lastRun()?.id === runId) {
         await props.refreshHome();
       }
     }
@@ -1648,6 +1755,7 @@ function QuickChatComposer(props: {
     const run = lastRun();
     if (!run || runAction()) return;
     const startedEpoch = props.workspaceEpoch;
+    const actionGeneration = ++runActionGeneration;
     setRunAction("refresh");
     setRunStatusMessage("");
     try {
@@ -1655,26 +1763,32 @@ function QuickChatComposer(props: {
         session: props.session,
         runId: run.id,
       });
-      if (props.workspaceEpoch !== startedEpoch) return;
+      if (props.workspaceEpoch !== startedEpoch || lastRun()?.id !== run.id) {
+        return;
+      }
       setLastRun(updated);
       setRunStatusMessage(`Run ${formatStatus(updated.status)}.`);
       if (isTakosMobileRunTerminalStatus(updated.status)) {
         await refreshAssistantPreviewFromThread(
           updated.threadId ?? run.threadId,
+          run.id,
           startedEpoch,
         );
       }
-      if (props.workspaceEpoch === startedEpoch) {
+      if (props.workspaceEpoch === startedEpoch && lastRun()?.id === run.id) {
         await props.refreshHome();
       }
     } catch (error) {
-      if (props.workspaceEpoch === startedEpoch) {
+      if (props.workspaceEpoch === startedEpoch && lastRun()?.id === run.id) {
         setRunStatusMessage(
           mobileErrorMessage(error, "Failed to refresh run."),
         );
       }
     } finally {
-      if (props.workspaceEpoch === startedEpoch) {
+      if (
+        props.workspaceEpoch === startedEpoch &&
+        runActionGeneration === actionGeneration
+      ) {
         setRunAction(undefined);
       }
     }
@@ -1686,6 +1800,7 @@ function QuickChatComposer(props: {
       return;
     }
     const startedEpoch = props.workspaceEpoch;
+    const actionGeneration = ++runActionGeneration;
     setRunAction("cancel");
     setRunStatusMessage("");
     try {
@@ -1693,16 +1808,21 @@ function QuickChatComposer(props: {
         session: props.session,
         runId: run.id,
       });
-      if (props.workspaceEpoch !== startedEpoch) return;
+      if (props.workspaceEpoch !== startedEpoch || lastRun()?.id !== run.id) {
+        return;
+      }
       setLastRun({ ...run, status: "cancelled" });
       setRunStatusMessage("Run cancelled.");
       await props.refreshHome();
     } catch (error) {
-      if (props.workspaceEpoch === startedEpoch) {
+      if (props.workspaceEpoch === startedEpoch && lastRun()?.id === run.id) {
         setRunStatusMessage(mobileErrorMessage(error, "Failed to cancel run."));
       }
     } finally {
-      if (props.workspaceEpoch === startedEpoch) {
+      if (
+        props.workspaceEpoch === startedEpoch &&
+        runActionGeneration === actionGeneration
+      ) {
         setRunAction(undefined);
       }
     }
@@ -1710,6 +1830,7 @@ function QuickChatComposer(props: {
 
   async function refreshAssistantPreviewFromThread(
     threadId: string | undefined,
+    runId: string,
     startedEpoch: number,
   ) {
     if (!threadId) return;
@@ -1720,7 +1841,9 @@ function QuickChatComposer(props: {
         limit: 6,
         latest: true,
       });
-      if (props.workspaceEpoch !== startedEpoch) return;
+      if (props.workspaceEpoch !== startedEpoch || lastRun()?.id !== runId) {
+        return;
+      }
       const assistantMessage = [...page.messages]
         .reverse()
         .find((message) => message.role === "assistant");
@@ -1746,17 +1869,34 @@ function QuickChatComposer(props: {
           <label class="compose-target">
             <span>Chat target</span>
             <select
+              ref={chatTargetSelectRef}
               name="chat-target"
               value={selectedThreadId() ?? NEW_CHAT_THREAD_VALUE}
               disabled={submitting()}
               onChange={(event) => {
+                setPendingCreatedThreadId(undefined);
                 setSelectedThreadId(event.currentTarget.value);
                 setPendingRetry(undefined);
               }}
             >
-              <option value={NEW_CHAT_THREAD_VALUE}>New chat</option>
+              <option
+                value={NEW_CHAT_THREAD_VALUE}
+                selected={
+                  (selectedThreadId() ?? NEW_CHAT_THREAD_VALUE) ===
+                  NEW_CHAT_THREAD_VALUE
+                }
+              >
+                New chat
+              </option>
               <For each={availableThreads()}>
-                {(thread) => <option value={thread.id}>{thread.title}</option>}
+                {(thread) => (
+                  <option
+                    value={thread.id}
+                    selected={thread.id === selectedThreadId()}
+                  >
+                    {thread.title}
+                  </option>
+                )}
               </For>
             </select>
           </label>
@@ -1971,6 +2111,7 @@ function ThreadTranscriptBrowser(props: {
     Record<string, PendingChatRetry>
   >({});
   const loadRequestVersions = new Map<string, number>();
+  let transcriptSelectRef: HTMLSelectElement | undefined;
 
   createEffect(
     on(
@@ -2018,6 +2159,47 @@ function ThreadTranscriptBrowser(props: {
       setSelectedThreadId(available[0].id);
     }
   });
+
+  // Re-sync the native <select> value whenever <For> replaces option nodes.
+  createEffect(() => {
+    threads();
+    const selected = selectedThreadId();
+    if (transcriptSelectRef && transcriptSelectRef.value !== selected) {
+      transcriptSelectRef.value = selected;
+    }
+  });
+
+  // Prune confirmed local messages when refreshed home previews include them.
+  createEffect(
+    on(
+      () => props.home?.threadList,
+      (list) => {
+        if (!list?.length) return;
+        setLocalMessages((previous) => {
+          let changed = false;
+          const next: Record<string, readonly TakosMobileThreadMessagePreview[]> =
+            { ...previous };
+          for (const thread of list) {
+            const currentLocal = next[thread.id];
+            if (!currentLocal?.length || !thread.recentMessages?.length) {
+              continue;
+            }
+            const pruned = pruneConfirmedLocalMessages(
+              currentLocal,
+              thread.recentMessages,
+            );
+            if (pruned !== currentLocal) {
+              changed = true;
+              if (pruned.length === 0) delete next[thread.id];
+              else next[thread.id] = pruned;
+            }
+          }
+          return changed ? next : previous;
+        });
+      },
+      { defer: true },
+    ),
+  );
 
   function selectThread(threadId: string) {
     setSelectedThreadId(threadId);
@@ -2086,6 +2268,16 @@ function ThreadTranscriptBrowser(props: {
           mode,
         ),
       }));
+      setLocalMessages((previous) => {
+        const currentLocal = previous[threadId];
+        if (!currentLocal?.length) return previous;
+        const pruned = pruneConfirmedLocalMessages(currentLocal, page.messages);
+        if (pruned === currentLocal) return previous;
+        const next = { ...previous };
+        if (pruned.length === 0) delete next[threadId];
+        else next[threadId] = pruned;
+        return next;
+      });
     } catch (error) {
       if (
         props.workspaceEpoch !== startedEpoch ||
@@ -2228,12 +2420,20 @@ function ThreadTranscriptBrowser(props: {
       <label class="compose-target thread-browser-select">
         <span>Thread</span>
         <select
+          ref={transcriptSelectRef}
           name="thread-transcript-target"
           value={selectedThreadId()}
           onChange={(event) => selectThread(event.currentTarget.value)}
         >
           <For each={threads()}>
-            {(thread) => <option value={thread.id}>{thread.title}</option>}
+            {(thread) => (
+              <option
+                value={thread.id}
+                selected={thread.id === selectedThreadId()}
+              >
+                {thread.title}
+              </option>
+            )}
           </For>
         </select>
       </label>
@@ -2357,6 +2557,25 @@ function AgentTasksPreview(props: {
       () => props.workspaceEpoch,
       () => {
         setTaskStates({});
+      },
+      { defer: true },
+    ),
+  );
+
+  // Clear non-loading optimistic overrides whenever refreshed server tasks arrive.
+  createEffect(
+    on(
+      () => props.tasks,
+      () => {
+        setTaskStates((previous) => {
+          let changed = false;
+          const next: Record<string, AgentTaskActionState> = {};
+          for (const [id, entry] of Object.entries(previous)) {
+            if (entry.loading) next[id] = entry;
+            else changed = true;
+          }
+          return changed ? next : previous;
+        });
       },
       { defer: true },
     ),
@@ -2740,6 +2959,40 @@ function RecentChatsPreview(props: {
     ),
   );
 
+  // Retire stale preview overrides and confirmed local replies whenever fresh
+  // home recentThreads arrive.
+  createEffect(
+    on(
+      () => props.home?.recentThreads,
+      (recentThreads) => {
+        setPreviewOverrides({});
+        if (!recentThreads?.length) return;
+        setLocalMessages((previous) => {
+          let changed = false;
+          const next: Record<string, readonly TakosMobileThreadMessagePreview[]> =
+            { ...previous };
+          for (const thread of recentThreads) {
+            const currentLocal = next[thread.id];
+            if (!currentLocal?.length || !thread.recentMessages?.length) {
+              continue;
+            }
+            const pruned = pruneConfirmedLocalMessages(
+              currentLocal,
+              thread.recentMessages,
+            );
+            if (pruned !== currentLocal) {
+              changed = true;
+              if (pruned.length === 0) delete next[thread.id];
+              else next[thread.id] = pruned;
+            }
+          }
+          return changed ? next : previous;
+        });
+      },
+      { defer: true },
+    ),
+  );
+
   function setReplyDraft(threadId: string, value: string) {
     setReplyDrafts((previous) => ({
       ...previous,
@@ -2879,6 +3132,16 @@ function RecentChatsPreview(props: {
           mode,
         ),
       }));
+      setLocalMessages((previous) => {
+        const currentLocal = previous[thread.id];
+        if (!currentLocal?.length) return previous;
+        const pruned = pruneConfirmedLocalMessages(currentLocal, page.messages);
+        if (pruned === currentLocal) return previous;
+        const next = { ...previous };
+        if (pruned.length === 0) delete next[thread.id];
+        else next[thread.id] = pruned;
+        return next;
+      });
     } catch (error) {
       if (
         props.workspaceEpoch !== startedEpoch ||
@@ -3248,17 +3511,28 @@ function NotificationsInboxPreview(props: {
     ),
   );
 
-  createEffect(() => {
-    const fresh = props.initialNotifications;
-    const initialCursor = props.initialCursor;
-    setNotifications((previous) =>
-      hasLoadedMore() ? reconcileInitialNotifications(previous, fresh) : fresh,
-    );
-    if (!hasLoadedMore()) {
-      setCursor(initialCursor ?? resolveNotificationCursor(fresh, 3));
-    }
-    setLoadError(undefined);
-  });
+  // Only reconcile when props.initialNotifications / props.initialCursor
+  // actually change; do NOT track hasLoadedMore(), or calling
+  // setHasLoadedMore(true) in loadMore() would re-apply stale unread props
+  // and reverse an intervening markAllRead().
+  createEffect(
+    on(
+      () => [props.initialNotifications, props.initialCursor] as const,
+      ([fresh, initialCursor]) => {
+        const loadedMore = untrack(() => hasLoadedMore());
+        setNotifications((previous) =>
+          loadedMore ? reconcileInitialNotifications(previous, fresh) : fresh,
+        );
+        setReadState((previous) =>
+          pruneResolvedNotificationReadStates(previous, fresh),
+        );
+        if (!loadedMore) {
+          setCursor(initialCursor ?? resolveNotificationCursor(fresh, 3));
+        }
+        setLoadError(undefined);
+      },
+    ),
+  );
 
   function notificationState(
     notification: TakosMobileNotificationPreview,

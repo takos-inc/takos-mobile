@@ -51,6 +51,8 @@ export interface TakosMobileChatSendProgress {
   readonly threadId?: string;
   readonly messageId?: string;
   readonly messageSent?: boolean;
+  readonly locale?: "ja" | "en";
+  readonly model?: string;
 }
 
 export class TakosMobileChatSendError extends Error {
@@ -229,8 +231,11 @@ export async function createTakosMobileChatMessage(
     input.resume?.spaceId?.trim() ||
     input.spaceId?.trim() ||
     (await resolveDefaultSpaceId(client.json));
-  const locale = input.locale ?? detectLocale();
-  const model = input.model ?? (await resolveSpaceModel(client.json, spaceId));
+  const locale = input.resume?.locale ?? input.locale ?? detectLocale();
+  const model =
+    input.resume?.model?.trim() ||
+    input.model ||
+    (await resolveSpaceModel(client.json, spaceId));
   let threadId = input.resume?.threadId?.trim() || input.threadId?.trim();
   if (!threadId) {
     try {
@@ -243,11 +248,11 @@ export async function createTakosMobileChatMessage(
       throw new TakosMobileChatSendError(
         error instanceof Error ? error.message : "Failed to create chat thread.",
         "thread",
-        { spaceId },
+        { spaceId, locale, model },
         { cause: error },
       );
     }
-    input.onProgress?.({ spaceId, threadId });
+    input.onProgress?.({ spaceId, threadId, locale, model });
   }
 
   const resumedMessageId =
@@ -273,7 +278,7 @@ export async function createTakosMobileChatMessage(
       throw new TakosMobileChatSendError(
         error instanceof Error ? error.message : "Failed to send chat message.",
         "message",
-        { spaceId, threadId },
+        { spaceId, threadId, locale, model },
         { cause: error },
       );
     }
@@ -282,6 +287,8 @@ export async function createTakosMobileChatMessage(
       threadId,
       ...(messageId ? { messageId } : {}),
       messageSent: true,
+      locale,
+      model,
     });
   }
 
@@ -310,6 +317,8 @@ export async function createTakosMobileChatMessage(
         threadId,
         ...(messageId ? { messageId } : {}),
         messageSent: true,
+        locale,
+        model,
       },
       { cause: error },
     );
@@ -646,8 +655,10 @@ function decodeThreadMessage(
     record.role === "user" || record.role === "assistant"
       ? record.role
       : undefined;
-  const content = mobileOptionalText(record.content);
-  if (!role || !content) return undefined;
+  const rawContent =
+    typeof record.content === "string" ? record.content : undefined;
+  const trimmedContent = rawContent?.trim();
+  if (!role || !rawContent || !trimmedContent) return undefined;
   return {
     id: mobileOptionalText(record.id),
     sequence:
@@ -656,8 +667,8 @@ function decodeThreadMessage(
         : undefined,
     role,
     text: fullText
-      ? content.replace(/\r\n?/g, "\n")
-      : content.replace(/\s+/g, " ").slice(0, 140),
+      ? rawContent.replace(/\r\n?/g, "\n")
+      : trimmedContent.replace(/\s+/g, " ").slice(0, 140),
     createdAt: mobileOptionalText(record.created_at),
   };
 }

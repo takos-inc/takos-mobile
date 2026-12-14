@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createReadStream, existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -202,6 +202,17 @@ export function inspectManifestXmlTree(
     issues.push("FCM messaging service intent is missing");
   }
   if (
+    !messaging.some(
+      (service) =>
+        service.attrs["android:name"] ===
+        "jp.takos.mobile.push.TakosFirebaseMessagingService",
+    )
+  ) {
+    issues.push(
+      "TakosFirebaseMessagingService declaration is missing from MESSAGING_EVENT services",
+    );
+  }
+  if (
     messaging.some((service) =>
       booleanAttribute(service.attrs["android:exported"], true),
     )
@@ -209,7 +220,42 @@ export function inspectManifestXmlTree(
     issues.push("FCM messaging service must not be exported");
   }
 
+  const metaData = application.children.filter(
+    (node) => node.tag === "meta-data",
+  );
+  const fidMeta = metaData.find(
+    (node) =>
+      node.attrs["android:name"] === "firebase_messaging_installation_id_enabled",
+  );
+  if (!fidMeta || !booleanAttribute(fidMeta.attrs["android:value"], false)) {
+    issues.push(
+      'APK must set meta-data firebase_messaging_installation_id_enabled="true"',
+    );
+  }
+  const autoInitMeta = metaData.find(
+    (node) =>
+      node.attrs["android:name"] === "firebase_messaging_auto_init_enabled",
+  );
+  if (
+    !autoInitMeta ||
+    booleanAttribute(autoInitMeta.attrs["android:value"], true)
+  ) {
+    issues.push(
+      'APK must set meta-data firebase_messaging_auto_init_enabled="false"',
+    );
+  }
+
   return issues;
+}
+
+function sha256File(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(filePath);
+    stream.on("data", (chunk) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex")));
+  });
 }
 
 function readPngDimensions(bytes) {
@@ -273,7 +319,7 @@ export async function inspectAndroidApk({
   const report = {
     kind: "takos.android-apk-inspection@v1",
     apk: file,
-    sha256: createHash("sha256").update(await readFile(file)).digest("hex"),
+    sha256: await sha256File(file),
     expected: {
       bundleId: identity.bundleId,
       version,
@@ -387,6 +433,12 @@ export async function inspectAndroidApk({
       ].join(", ")}`,
     );
   }
+  const adaptiveLauncherXml = entries.find((entry) =>
+    /^res\/mipmap-anydpi-v26\/ic_launcher\.xml$/u.test(entry),
+  );
+  if (!adaptiveLauncherXml) {
+    report.issues.push("APK is missing res/mipmap-anydpi-v26/ic_launcher.xml");
+  }
   const xxxhdpiLauncher = iconEntries.find((entry) =>
     /^res\/mipmap-xxxhdpi[^/]*\/ic_launcher\.png$/u.test(entry),
   );
@@ -398,35 +450,38 @@ export async function inspectAndroidApk({
       "APK is missing xxxhdpi product launcher PNGs (ic_launcher.png and ic_launcher_foreground.png)",
     );
   } else {
-    const expectedLauncherBytes = await readFile(
-      path.join(
-        projectDir,
-        "src-tauri/icons/android/mipmap-xxxhdpi/ic_launcher.png",
-      ),
-    );
-    const expectedDims = readPngDimensions(expectedLauncherBytes);
-    const apkLauncherBytes = success("unzip", ["-p", file, xxxhdpiLauncher], true);
-    const apkDims = readPngDimensions(apkLauncherBytes);
-    if (
-      !expectedDims ||
-      !apkDims ||
-      apkDims.width !== expectedDims.width ||
-      apkDims.height !== expectedDims.height
-    ) {
-      report.issues.push(
-        `Packaged ${xxxhdpiLauncher} dimensions do not match product source icon`,
+    for (const [apkEntry, iconFile] of [
+      [xxxhdpiLauncher, "ic_launcher.png"],
+      [xxxhdpiForeground, "ic_launcher_foreground.png"],
+    ]) {
+      const expectedBytes = await readFile(
+        path.join(projectDir, "src-tauri/icons/android/mipmap-xxxhdpi", iconFile),
       );
-    }
-    const generatedLauncherPath = path.join(
-      projectDir,
-      "src-tauri/gen/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png",
-    );
-    if (existsSync(generatedLauncherPath)) {
-      const generatedBytes = await readFile(generatedLauncherPath);
-      if (!generatedBytes.equals(expectedLauncherBytes)) {
+      const expectedDims = readPngDimensions(expectedBytes);
+      const apkIconBytes = success("unzip", ["-p", file, apkEntry], true);
+      const apkDims = readPngDimensions(apkIconBytes);
+      if (
+        !expectedDims ||
+        !apkDims ||
+        apkDims.width !== expectedDims.width ||
+        apkDims.height !== expectedDims.height
+      ) {
         report.issues.push(
-          "Generated Android launcher icon does not match checked-in src-tauri/icons/android asset",
+          `Packaged ${apkEntry} dimensions do not match product source ${iconFile}`,
         );
+      }
+      const generatedIconPath = path.join(
+        projectDir,
+        "src-tauri/gen/android/app/src/main/res/mipmap-xxxhdpi",
+        iconFile,
+      );
+      if (existsSync(generatedIconPath)) {
+        const generatedBytes = await readFile(generatedIconPath);
+        if (!generatedBytes.equals(expectedBytes)) {
+          report.issues.push(
+            `Generated Android ${iconFile} does not match checked-in src-tauri/icons/android asset`,
+          );
+        }
       }
     }
   }
@@ -461,42 +516,50 @@ export async function inspectAndroidApk({
     x86: "Intel 80386",
     x86_64: "Advanced Micro Devices X86-64",
   };
+  const sixteenKibAbis = new Set(["arm64-v8a", "x86_64"]);
   const scratch = await mkdtemp(path.join(tmpdir(), "takos-apk-inspection-"));
   try {
     for (const [index, name] of libraries.entries()) {
-      const entry = /^lib\/([^/]+)\/[A-Za-z0-9_.+-]+\.so$/u.exec(name);
+      const entry = /^lib\/([^/]+)\/([A-Za-z0-9_.+-]+\.so)$/u.exec(name);
       if (!entry || !machines[entry[1]]) {
         report.issues.push(`Unsupported native library entry: ${name}`);
         continue;
       }
-      const bytes = success("unzip", ["-p", file, name], true);
-      const extracted = path.join(scratch, `${index}.so`);
-      await writeFile(extracted, bytes, { mode: 0o600, flag: "wx" });
+      const abi = entry[1];
+      const baseName = entry[2];
+      const extractDir = path.join(scratch, String(index));
+      await mkdir(extractDir, { mode: 0o700 });
+      // Extract directly to disk (avoiding stdout maxBuffer limits on large
+      // unstripped debug Rust .so libraries).
+      success("unzip", ["-o", "-j", "-q", file, name, "-d", extractDir]);
+      const extracted = path.join(extractDir, baseName);
       const elf = String(success(readelf, ["-W", "-h", "-l", extracted]));
       const machine = /^\s*Machine:\s*(.+)$/mu.exec(elf)?.[1]?.trim();
       const loads = elf
         .split(/\r?\n/u)
         .filter((line) => /^\s*LOAD\s/u.test(line))
         .map((line) => line.trim().split(/\s+/u));
+      const require16Kib = sixteenKibAbis.has(abi);
       const loadAligned =
         loads.length > 0 &&
-        loads.every((row) => {
-          const align = row.at(-1);
-          if (
-            ![row[1], row[2], align].every((value) =>
-              /^0x[0-9a-f]+$/iu.test(value ?? ""),
-            )
-          ) {
-            return false;
-          }
-          const size = BigInt(align);
-          return (
-            size >= 16384n &&
-            size % 16384n === 0n &&
-            BigInt(row[1]) % size === BigInt(row[2]) % size
-          );
-        });
-      if (machine !== machines[entry[1]] || !loadAligned) {
+        (!require16Kib ||
+          loads.every((row) => {
+            const align = row.at(-1);
+            if (
+              ![row[1], row[2], align].every((value) =>
+                /^0x[0-9a-f]+$/iu.test(value ?? ""),
+              )
+            ) {
+              return false;
+            }
+            const size = BigInt(align);
+            return (
+              size >= 16384n &&
+              size % 16384n === 0n &&
+              BigInt(row[1]) % size === BigInt(row[2]) % size
+            );
+          }));
+      if (machine !== machines[abi] || !loadAligned) {
         report.issues.push(
           `Invalid native machine or 16 KiB LOAD alignment: ${name}`,
         );
@@ -505,17 +568,14 @@ export async function inspectAndroidApk({
         entry: name,
         machine,
         loadAligned,
-        sha256: createHash("sha256").update(bytes).digest("hex"),
+        sha256: await sha256File(extracted),
       });
     }
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
 
-  if (
-    createHash("sha256").update(await readFile(file)).digest("hex") !==
-    report.sha256
-  ) {
+  if ((await sha256File(file)) !== report.sha256) {
     report.issues.push("APK changed during inspection");
   }
   return { ...report, ok: report.issues.length === 0 };

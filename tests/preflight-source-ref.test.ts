@@ -50,6 +50,11 @@ test("mobile preflight source ref parser accepts quoted, unquoted, and expressio
   expect(
     extractPinnedMobileKitSourceRef(`MOBILE_KIT_SOURCE_REF: ${pinnedRef}a`),
   ).toBeNull();
+  expect(
+    extractPinnedMobileKitSourceRef(
+      `MOBILE_KIT_SOURCE_REF: \${{ inputs.ref || 'main' || '${pinnedRef}' }}`,
+    ),
+  ).toBeNull();
 });
 
 test("mobile preflight source status reports only local committed parity", () => {
@@ -233,12 +238,86 @@ test("CI and native preflight workflows pin mobile-kit, takos, and actions consi
     }
   }
 
-  // Verify rust-security ignores only the two Stronghold-locked advisories.
+  // Verify rust-security ignores ONLY the two Stronghold-locked advisories.
   const auditStep = mobileNative.doc.jobs?.["rust-security"]?.steps?.find(
     (step) => step.run?.includes("cargo audit"),
   );
-  expect(auditStep?.run).toContain("--ignore RUSTSEC-2026-0387");
-  expect(auditStep?.run).toContain("--ignore RUSTSEC-2026-0620");
+  const ignoredAdvisories = [
+    ...(auditStep?.run?.matchAll(/--ignore\s+(RUSTSEC-\d{4}-\d{4})/gu) ?? []),
+  ].map((match) => match[1]);
+  expect(ignoredAdvisories).toEqual([
+    "RUSTSEC-2026-0387",
+    "RUSTSEC-2026-0620",
+  ]);
+
+  // Verify every job that checks out mobile-kit validates MOBILE_KIT_SOURCE_REF
+  // is a 40-char SHA BEFORE running actions/checkout, and pins the checkout ref.
+  for (const jobId of ["repository-contract", "android", "ios"]) {
+    const steps = mobileNative.doc.jobs?.[jobId]?.steps ?? [];
+    const validateIdx = steps.findIndex((step) =>
+      step.run?.includes("^[0-9a-f]{40}$"),
+    );
+    const checkoutIdx = steps.findIndex(
+      (step) =>
+        step.uses?.startsWith("actions/checkout@") &&
+        step.with?.repository === "tako0614/mobile-kit",
+    );
+    expect(validateIdx).toBeGreaterThanOrEqual(0);
+    expect(checkoutIdx).toBeGreaterThan(validateIdx);
+    expect(steps[checkoutIdx]?.with).toMatchObject({
+      ref: "${{ env.MOBILE_KIT_SOURCE_REF }}",
+      path: "mobile-kit",
+      "persist-credentials": false,
+    });
+  }
+
+  // Verify Rust toolchain meets Cargo MSRV and JS/Rust Tauri plugin minor
+  // versions stay in lockstep across package.json and src-tauri/Cargo.lock.
+  expect(
+    compareSemverMinimum(nativePreflight.doc.env?.RUST_TOOLCHAIN ?? "", "1.94"),
+  ).toBe(true);
+  expect(
+    compareSemverMinimum(mobileNative.doc.env?.RUST_TOOLCHAIN ?? "", "1.94"),
+  ).toBe(true);
+  const pkg = JSON.parse(
+    readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+  ) as {
+    dependencies?: Record<string, string>;
+    devDependencies?: Record<string, string>;
+  };
+  const cargoLock = readFileSync(
+    new URL("../src-tauri/Cargo.lock", import.meta.url),
+    "utf8",
+  );
+  const cargoVersions = new Map<string, string>();
+  for (const match of cargoLock.matchAll(
+    /\[\[package\]\]\nname = "(tauri[^"]*)"\nversion = "([^"]+)"/gu,
+  )) {
+    cargoVersions.set(match[1], match[2]);
+  }
+  const majorMinor = (version: string) =>
+    version.replace(/^[^0-9]*/u, "").split(".").slice(0, 2).join(".");
+  const pairedPlugins = [
+    ["@tauri-apps/api", "tauri"],
+    ["@tauri-apps/cli", "tauri"],
+    ["@tauri-apps/plugin-barcode-scanner", "tauri-plugin-barcode-scanner"],
+    ["@tauri-apps/plugin-biometric", "tauri-plugin-biometric"],
+    ["@tauri-apps/plugin-clipboard-manager", "tauri-plugin-clipboard-manager"],
+    ["@tauri-apps/plugin-deep-link", "tauri-plugin-deep-link"],
+    ["@tauri-apps/plugin-http", "tauri-plugin-http"],
+    ["@tauri-apps/plugin-notification", "tauri-plugin-notification"],
+    ["@tauri-apps/plugin-opener", "tauri-plugin-opener"],
+    ["@tauri-apps/plugin-os", "tauri-plugin-os"],
+    ["@tauri-apps/plugin-store", "tauri-plugin-store"],
+    ["@tauri-apps/plugin-stronghold", "tauri-plugin-stronghold"],
+  ] as const;
+  for (const [jsPkg, rustCrate] of pairedPlugins) {
+    const jsSpec = pkg.dependencies?.[jsPkg] ?? pkg.devDependencies?.[jsPkg];
+    const rustVer = cargoVersions.get(rustCrate);
+    expect(jsSpec).toBeDefined();
+    expect(rustVer).toBeDefined();
+    expect(majorMinor(jsSpec!)).toBe(majorMinor(rustVer!));
+  }
 });
 
 test("Android APK manifest inspector enforces backup, camera, deep-link, and FCM rules", () => {
@@ -269,10 +348,17 @@ E: manifest (line=1)
         E: data (line=11)
           A: android:scheme(0x01010027)="takos"
     E: service (line=12)
+      A: android:name(0x01010003)="jp.takos.mobile.push.TakosFirebaseMessagingService"
       A: android:exported(0x01010010)=(type 0x12)0x0
       E: intent-filter (line=13)
         E: action (line=14)
           A: android:name(0x01010003)="com.google.firebase.MESSAGING_EVENT"
+    E: meta-data (line=15)
+      A: android:name(0x01010003)="firebase_messaging_installation_id_enabled"
+      A: android:value(0x01010024)=(type 0x12)0xffffffff
+    E: meta-data (line=16)
+      A: android:name(0x01010003)="firebase_messaging_auto_init_enabled"
+      A: android:value(0x01010024)=(type 0x12)0x0
 `;
 
   expect(
@@ -296,6 +382,10 @@ E: manifest (line=1)
     .replace(
       'A: android:required(0x0101028e)=(type 0x12)0x0',
       'A: android:required(0x0101028e)=(type 0x12)0xffffffff',
+    )
+    .replace(
+      'A: android:name(0x01010003)="jp.takos.mobile.push.TakosFirebaseMessagingService"',
+      'A: android:name(0x01010003)="com.example.OtherMessagingService"',
     );
   const brokenIssues = inspectManifestXmlTree(brokenManifest, {
     schemes: ["takos"],
@@ -305,12 +395,17 @@ E: manifest (line=1)
   expect(brokenIssues).toContain(
     'Camera feature android.hardware.camera.any must set android:required="false"',
   );
+  expect(brokenIssues).toContain(
+    "TakosFirebaseMessagingService declaration is missing from MESSAGING_EVENT services",
+  );
 });
 
 test("iOS app bundle inspector validates Info.plist, MinimumOSVersion, and opaque RGB icons", () => {
   expect(compareSemverMinimum("15.4", "15.4")).toBe(true);
   expect(compareSemverMinimum("16.0", "15.4")).toBe(true);
   expect(compareSemverMinimum("15.3", "15.4")).toBe(false);
+  expect(compareSemverMinimum("15.4beta", "15.4")).toBe(false);
+  expect(compareSemverMinimum("", "15.4")).toBe(false);
 
   expect(
     inspectIosInfoPlistObject(

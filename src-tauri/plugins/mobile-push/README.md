@@ -17,9 +17,11 @@ FCM value is an opaque FID that the gateway sends as `message.fid`.
 iOS requests display authorization separately from APNs registration,
 registers when a signed-in push request needs a token, unregisters on sign-out,
 and keeps the current registration's variable-length device token in memory
-only. Its reported `sandbox` or `production` environment is derived from the
-signed `aps-environment` entitlement; token requests fail closed when that
-entitlement is missing or invalid.
+only. Its reported `sandbox` or `production` environment is derived fail-closed
+from `embedded.mobileprovision`'s `aps-environment` entitlement (or build-synced
+`Info.plist` `TakosApnsEnvironment` when App Store builds strip the embedded
+provisioning profile per Apple TN3125); token requests fail closed when neither
+yields a valid environment.
 
 Native events are queued only until the first matching JavaScript listener is
 activated. Tauri's own listener registry remains authoritative after that

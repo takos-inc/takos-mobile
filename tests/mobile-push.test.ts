@@ -140,7 +140,317 @@ test("Takos native push retries listener and native cleanup boundaries", async (
   expect(deactivateAttempts).toBe(2);
 });
 
-test("iOS native push keeps APNs tokens session-local and trusts the signed entitlement", () => {
+test("Takos native push does not leak push handle or deliver events after 2 failed unlisten calls", async () => {
+  let deliveredAfterUnregister = 0;
+  let emittedHandler: ((payload: unknown) => void) | undefined;
+  let unlistenCalls = 0;
+  let deactivateCalls = 0;
+  const module = createTakosMobilePushPluginModule({
+    invoke: (async (command: string) => {
+      if (command === "plugin:mobile-push|deactivate_event") {
+        deactivateCalls += 1;
+      }
+    }) as typeof invoke,
+    addPluginListener: (async <T>(
+      _plugin: string,
+      _event: string,
+      handler: (payload: T) => void,
+    ) => {
+      emittedHandler = handler as (payload: unknown) => void;
+      return listener(() => {
+        unlistenCalls += 1;
+        if (unlistenCalls <= 2) {
+          throw new Error("transient unlisten failure");
+        }
+      });
+    }) as typeof addPluginListener,
+  });
+
+  const subscription = await module.onNotificationReceived!(() => {
+    deliveredAfterUnregister += 1;
+  });
+
+  // First unregister fails both unlisten attempts, but still deactivates native
+  // event and immediately silences JS delivery while keeping custody for retry.
+  await expect(subscription.unregister()).rejects.toThrow(
+    "transient unlisten failure",
+  );
+  expect(unlistenCalls).toBe(2);
+  expect(deactivateCalls).toBe(1);
+
+  // Events delivered on the lingering listener after unregister must be dropped.
+  emittedHandler?.({ title: "Stale push", data: {} });
+  expect(deliveredAfterUnregister).toBe(0);
+
+  // Subsequent retry finishes releasing the listener without repeating deactivate.
+  await subscription.unregister();
+  expect(unlistenCalls).toBe(3);
+  expect(deactivateCalls).toBe(1);
+});
+
+test("Takos native push retries deactivate independently when listener already unregistered", async () => {
+  let unlistenCalls = 0;
+  let deactivateCalls = 0;
+  const module = createTakosMobilePushPluginModule({
+    invoke: (async (command: string) => {
+      if (command === "plugin:mobile-push|deactivate_event") {
+        deactivateCalls += 1;
+        if (deactivateCalls <= 2) throw new Error("deactivate lost");
+      }
+    }) as typeof invoke,
+    addPluginListener: (async () =>
+      listener(() => {
+        unlistenCalls += 1;
+      })) as typeof addPluginListener,
+  });
+
+  const subscription = await module.onTokenRefresh!(() => undefined);
+  await expect(subscription.unregister()).rejects.toThrow("deactivate lost");
+  expect(unlistenCalls).toBe(1);
+  expect(deactivateCalls).toBe(2);
+
+  // Second call must skip listener.unregister() and complete deactivate_event.
+  await subscription.unregister();
+  expect(unlistenCalls).toBe(1);
+  expect(deactivateCalls).toBe(3);
+});
+
+test("Takos native push deduplicates concurrent unregister() calls", async () => {
+  let unlistenCalls = 0;
+  let deactivateCalls = 0;
+  let releaseUnlisten!: () => void;
+  const module = createTakosMobilePushPluginModule({
+    invoke: (async (command: string) => {
+      if (command === "plugin:mobile-push|deactivate_event") {
+        deactivateCalls += 1;
+      }
+    }) as typeof invoke,
+    addPluginListener: (async () => ({
+      plugin: "mobile-push",
+      event: "notification-tapped",
+      channelId: 1,
+      async unregister() {
+        unlistenCalls += 1;
+        await new Promise<void>((resolve) => {
+          releaseUnlisten = resolve;
+        });
+      },
+    } as PluginListener)) as typeof addPluginListener,
+  });
+
+  const subscription = await module.onNotificationTapped!(() => undefined);
+  const first = subscription.unregister();
+  const second = subscription.unregister();
+  releaseUnlisten();
+  await Promise.all([first, second]);
+
+  expect(unlistenCalls).toBe(1);
+  expect(deactivateCalls).toBe(1);
+});
+
+test("Takos native push prevents late listener activation or getToken from undoing sign-out suppression", async () => {
+  const invoked: string[] = [];
+  let listenerUnregistered = 0;
+  let releaseAddListener!: () => void;
+  let releaseGetToken!: () => void;
+
+  const module = createTakosMobilePushPluginModule({
+    invoke: (async (command: string) => {
+      invoked.push(command);
+      if (command === "plugin:mobile-push|get_token") {
+        await new Promise<void>((resolve) => {
+          releaseGetToken = resolve;
+        });
+        return { token: "late-token", provider: "apns", environment: "sandbox" };
+      }
+      return undefined;
+    }) as typeof invoke,
+    addPluginListener: (async () => {
+      await new Promise<void>((resolve) => {
+        releaseAddListener = resolve;
+      });
+      return listener(() => {
+        listenerUnregistered += 1;
+      });
+    }) as typeof addPluginListener,
+  });
+
+  // Start listener registration and getToken BEFORE sign-out.
+  const subPromise = module.onNotificationReceived!(() => undefined);
+  const tokenPromise = module.getToken();
+
+  // Sign-out completes while both are still in flight.
+  await module.unregister!();
+  expect(invoked).toContain("plugin:mobile-push|unregister");
+
+  // Delayed addPluginListener resolves AFTER sign-out: must NOT call activate_event!
+  releaseAddListener();
+  const handle = await subPromise;
+  await handle.unregister();
+  expect(invoked).not.toContain("plugin:mobile-push|activate_event");
+  expect(listenerUnregistered).toBe(1);
+
+  // Delayed getToken resolves AFTER sign-out: must reject and re-invoke unregister!
+  releaseGetToken();
+  await expect(tokenPromise).rejects.toThrow("cancelled by sign-out");
+  expect(
+    invoked.filter((command) => command === "plugin:mobile-push|unregister"),
+  ).toHaveLength(2);
+});
+
+test("Takos native push guards delayed permission grant after sign-out and prevents stale getToken from unregistering a new session", async () => {
+  const invoked: string[] = [];
+  let releasePermission!: () => void;
+  let releaseOldToken!: () => void;
+  let getTokenCalls = 0;
+
+  const module = createTakosMobilePushPluginModule({
+    invoke: (async (command: string) => {
+      invoked.push(command);
+      if (command === "plugin:mobile-push|request_permission") {
+        await new Promise<void>((resolve) => {
+          releasePermission = resolve;
+        });
+        return { granted: true };
+      }
+      if (command === "plugin:mobile-push|get_token") {
+        getTokenCalls += 1;
+        if (getTokenCalls === 1) {
+          await new Promise<void>((resolve) => {
+            releaseOldToken = resolve;
+          });
+          return { token: "session-a-token", provider: "fcm", environment: "production" };
+        }
+        return { token: "session-b-token", provider: "fcm", environment: "production" };
+      }
+      return undefined;
+    }) as typeof invoke,
+    addPluginListener: (async () => listener()) as typeof addPluginListener,
+  });
+
+  // Session A starts permission prompt and getToken before sign-out.
+  const permPromise = module.requestPermission();
+  const oldTokenPromise = module.getToken();
+
+  // Session A signs out.
+  await module.unregister!();
+  expect(
+    invoked.filter((command) => command === "plugin:mobile-push|unregister"),
+  ).toHaveLength(1);
+
+  // Delayed permission grant from Session A must return granted=false after sign-out.
+  releasePermission();
+  expect(await permPromise).toEqual({ granted: false });
+
+  // Session B signs in and obtains its token.
+  const sessionBToken = await module.getToken();
+  expect(sessionBToken.token).toBe("session-b-token");
+
+  // Session A's old getToken finally resolves: must reject WITHOUT unregistering Session B!
+  releaseOldToken();
+  await expect(oldTokenPromise).rejects.toThrow("cancelled by sign-out");
+  expect(
+    invoked.filter((command) => command === "plugin:mobile-push|unregister"),
+  ).toHaveLength(1);
+});
+
+test("Takos native push prevents stale token or old subscription teardown from disturbing Session B listeners", async () => {
+  const invoked: string[] = [];
+  let releaseOldToken!: () => void;
+  let listenerACleaned = 0;
+  let listenerBCleaned = 0;
+  let listenerCount = 0;
+
+  const module = createTakosMobilePushPluginModule({
+    invoke: (async (command: string) => {
+      invoked.push(command);
+      if (command === "plugin:mobile-push|get_token") {
+        await new Promise<void>((resolve) => {
+          releaseOldToken = resolve;
+        });
+        return { token: "session-a-token", provider: "fcm", environment: "production" };
+      }
+      return undefined;
+    }) as typeof invoke,
+    addPluginListener: (async () => {
+      listenerCount += 1;
+      const id = listenerCount;
+      return listener(() => {
+        if (id === 1) listenerACleaned += 1;
+        else listenerBCleaned += 1;
+      });
+    }) as typeof addPluginListener,
+  });
+
+  // Session A activates listener and starts getToken, then signs out.
+  const subA = await module.onNotificationTapped!(() => undefined);
+  const oldTokenPromise = module.getToken();
+  await module.unregister!();
+
+  // Session B activates its tap listener BEFORE calling getToken().
+  const subB = await module.onNotificationTapped!(() => undefined);
+  expect(
+    invoked.filter((command) => command === "plugin:mobile-push|activate_event"),
+  ).toHaveLength(2);
+
+  // Session A's delayed getToken resolves: must NOT call unregister() on Session B!
+  releaseOldToken();
+  await expect(oldTokenPromise).rejects.toThrow("cancelled by sign-out");
+  expect(
+    invoked.filter((command) => command === "plugin:mobile-push|unregister"),
+  ).toHaveLength(1);
+
+  // Session A's old handle tears down late: must clean listener A WITHOUT deactivating Session B!
+  await subA.unregister();
+  expect(listenerACleaned).toBe(1);
+  expect(listenerBCleaned).toBe(0);
+  expect(
+    invoked.filter((command) => command === "plugin:mobile-push|deactivate_event"),
+  ).toHaveLength(0);
+
+  // Session B's own teardown still deactivates normally.
+  await subB.unregister();
+  expect(listenerBCleaned).toBe(1);
+  expect(
+    invoked.filter((command) => command === "plugin:mobile-push|deactivate_event"),
+  ).toHaveLength(1);
+});
+
+test("Takos native push aborts stale deactivate_event retry if Session B activates while first attempt is pending", async () => {
+  let deactivateAttempts = 0;
+  let rejectFirstDeactivate!: (error: Error) => void;
+
+  const module = createTakosMobilePushPluginModule({
+    invoke: (async (command: string) => {
+      if (command === "plugin:mobile-push|deactivate_event") {
+        deactivateAttempts += 1;
+        if (deactivateAttempts === 1) {
+          await new Promise<void>((_, reject) => {
+            rejectFirstDeactivate = reject;
+          });
+        }
+      }
+      return undefined;
+    }) as typeof invoke,
+    addPluginListener: (async () => listener()) as typeof addPluginListener,
+  });
+
+  const subA = await module.onNotificationReceived!(() => undefined);
+  // Session A starts unregister; first deactivate_event attempt is pending.
+  const subAUnregister = subA.unregister();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(deactivateAttempts).toBe(1);
+
+  // Session B installs a newer listener while Session A's first deactivate attempt is in flight.
+  await module.onNotificationReceived!(() => undefined);
+
+  // Session A's first deactivate attempt fails: retry MUST abort without a second deactivate_event!
+  rejectFirstDeactivate(new Error("transient deactivate failure"));
+  await subAUnregister;
+  expect(deactivateAttempts).toBe(1);
+});
+
+test("iOS native push uses public-API APNs environment and foreground presentation without SecTask", () => {
   const source = readFileSync(
     new URL(
       "../src-tauri/plugins/mobile-push/ios/Sources/MobilePushPlugin.swift",
@@ -158,17 +468,121 @@ test("iOS native push keeps APNs tokens session-local and trusts the signed enti
   expect(source).toContain(
     "Registration is session-bound and starts from getToken()",
   );
-  expect(source).toContain("SecTaskCopyValueForEntitlement");
-  expect(source).toContain('"aps-environment" as CFString');
+  expect(source).toContain('forResource: "embedded", withExtension: "mobileprovision"');
+  expect(source).toContain("PropertyListSerialization.propertyList");
+  expect(source).toContain('plist["Entitlements"]');
+  expect(source).toContain('entitlements["aps-environment"]');
+  expect(source).toContain('forInfoDictionaryKey: "TakosApnsEnvironment"');
   expect(source).toContain('case "development":');
   expect(source).toContain('return "sandbox"');
   expect(source).toContain('case "production":');
   expect(source).toContain('return "production"');
+  expect(source).not.toContain("SecTaskCreateFromSelf");
+  expect(source).not.toContain("SecTaskCopyValueForEntitlement");
+  expect(source).not.toContain("import Security");
   expect(source).not.toContain("#if DEBUG");
+  expect(source).not.toContain('?? "production"');
+  expect(source).not.toMatch(/default:\s*return\s+"production"/);
   expect(source).not.toContain("UserDefaults");
   expect(
     source.match(/invoke\.reject\("APNs device token is unavailable\."\)/g),
   ).toHaveLength(1);
+  // Foreground APNs push notifications must be presented directly instead of
+  // being forwarded to tauri-plugin-notification (which suppresses banners).
+  const willPresentMatch = source.match(
+    /func userNotificationCenter\([\s\S]*?willPresent[\s\S]*?\n    \}/,
+  );
+  expect(willPresentMatch).not.toBeNull();
+  const willPresentBody = willPresentMatch![0];
+  expect(willPresentBody).toContain("UNPushNotificationTrigger.self");
+  expect(willPresentBody).toContain("isSessionPushSuppressed()");
+  const bannerIdx = willPresentBody.indexOf("[.banner, .list, .sound, .badge]");
+  const forwardIdx = willPresentBody.indexOf("forwardedDelegate");
+  expect(bannerIdx).toBeGreaterThanOrEqual(0);
+  expect(forwardIdx).toBeGreaterThan(bannerIdx);
+  // Explicit sign-out (unregister) clears and suppresses all session-scoped events
+  // even before JS listeners are activated.
+  expect(source).toContain("self.pendingEvents.removeAll()");
+  expect(source).toContain("self.suppressedEvents.formUnion(allowedEvents)");
+});
+
+test("Android mobile-push plugin declares appcompat, Firebase BoM 34.19.0, and guards uninitialized Firebase", () => {
+  const gradle = readFileSync(
+    new URL(
+      "../src-tauri/plugins/mobile-push/android/build.gradle.kts",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const plugin = readFileSync(
+    new URL(
+      "../src-tauri/plugins/mobile-push/android/src/main/java/MobilePushPlugin.kt",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const runtime = readFileSync(
+    new URL(
+      "../src-tauri/plugins/mobile-push/android/src/main/java/MobilePushRuntime.kt",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+
+  expect(gradle).toContain('implementation("androidx.appcompat:appcompat:1.7.1")');
+  expect(gradle).toContain(
+    'implementation(platform("com.google.firebase:firebase-bom:34.19.0"))',
+  );
+
+  // P2-Firebase: check FirebaseApp.getApps(currentActivity).isNotEmpty() and catch
+  // IllegalStateException before posting timeouts in getToken() and unregister().
+  expect(plugin).toContain("FirebaseApp.getApps(currentActivity).isNotEmpty()");
+  expect(plugin).toContain("Application.ActivityLifecycleCallbacks");
+  expect(plugin).toContain("registerActivityLifecycleCallbacks");
+  expect(plugin).toContain("override fun onRestart(activity: AppCompatActivity)");
+  expect(plugin).toContain("catch (_: IllegalStateException)");
+  const getTokenStart = plugin.indexOf("fun getToken(");
+  const unregisterStart = plugin.indexOf("fun unregister(");
+  const activateStart = plugin.indexOf("fun activateEvent(");
+  expect(getTokenStart).toBeGreaterThanOrEqual(0);
+  expect(unregisterStart).toBeGreaterThan(getTokenStart);
+  expect(activateStart).toBeGreaterThan(unregisterStart);
+
+  const getTokenBody = plugin.slice(getTokenStart, unregisterStart);
+  const getTokenInitIdx = getTokenBody.indexOf("isFirebaseInitialized()");
+  const getTokenCatchIdx = getTokenBody.indexOf("catch (_: IllegalStateException)");
+  const getTokenTimeoutIdx = getTokenBody.indexOf("handler.postDelayed");
+  expect(getTokenInitIdx).toBeGreaterThanOrEqual(0);
+  expect(getTokenCatchIdx).toBeGreaterThanOrEqual(0);
+  expect(getTokenTimeoutIdx).toBeGreaterThan(getTokenInitIdx);
+  expect(getTokenTimeoutIdx).toBeGreaterThan(getTokenCatchIdx);
+  expect(getTokenBody).toContain("disableFailedRegistration(generation");
+
+  const unregisterBody = plugin.slice(unregisterStart, activateStart);
+  const unregInitIdx = unregisterBody.indexOf("isFirebaseInitialized()");
+  const unregCatchIdx = unregisterBody.indexOf("catch (_: IllegalStateException)");
+  const unregTimeoutIdx = unregisterBody.indexOf("handler.postDelayed");
+  expect(unregInitIdx).toBeGreaterThanOrEqual(0);
+  expect(unregCatchIdx).toBeGreaterThanOrEqual(0);
+  expect(unregTimeoutIdx).toBeGreaterThan(unregInitIdx);
+  expect(unregTimeoutIdx).toBeGreaterThan(unregCatchIdx);
+
+  // P1-08 & lifecycle invariants: listener activation tracked per
+  // MobilePushPlugin instance, retained singleton plugins re-attach cleanly
+  // after Activity recreation, replaced plugins are retired, sign-out clears
+  // and suppresses all session events before listener activation, and each
+  // registration attempt gets an independent generation.
+  expect(runtime).toContain("WeakHashMap<MobilePushPlugin, MutableSet<String>>");
+  expect(runtime).toContain("retiredPlugins");
+  expect(runtime).toContain("fun disableRegistrationIfCurrent(generation: Long): Boolean");
+  expect(runtime).toContain("suppressedEvents.addAll(ALL_PUSH_EVENTS)");
+  expect(runtime).toContain("private val suppressedEvents = mutableSetOf<String>()");
+  expect(runtime).not.toContain("suppressedEvents.clear()");
+  expect(runtime).toContain("fun deactivate(event: String, current: MobilePushPlugin)");
+  expect(runtime).toContain("if (plugin !== current) return");
+  expect(runtime).toContain("return@synchronized emptyList<JSObject>()");
+  expect(plugin).toContain("MobilePushRuntime.deactivate(event, this)");
+  expect(plugin).toContain("MobilePushRuntime.attach(this)");
 });
 
 test("native push token requests have an explicit timeout", () => {

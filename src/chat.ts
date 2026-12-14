@@ -17,6 +17,8 @@ export interface LoadTakosMobileThreadMessagesInput {
   readonly limit?: number;
   readonly offset?: number;
   readonly latest?: boolean;
+  /** Preserve full message body and newlines (used for full transcripts). */
+  readonly fullText?: boolean;
   readonly fetch?: FetchLike;
 }
 
@@ -44,11 +46,40 @@ export interface TakosMobileThreadMessagePreview {
   readonly createdAt?: string;
 }
 
+export interface TakosMobileChatSendProgress {
+  readonly spaceId?: string;
+  readonly threadId?: string;
+  readonly messageId?: string;
+  readonly messageSent?: boolean;
+  readonly locale?: "ja" | "en";
+  readonly model?: string;
+}
+
+export class TakosMobileChatSendError extends Error {
+  readonly stage: "thread" | "message" | "run";
+  readonly progress: TakosMobileChatSendProgress;
+
+  constructor(
+    message: string,
+    stage: "thread" | "message" | "run",
+    progress: TakosMobileChatSendProgress,
+    options?: { readonly cause?: unknown },
+  ) {
+    super(message, options);
+    this.name = "TakosMobileChatSendError";
+    this.stage = stage;
+    this.progress = progress;
+  }
+}
+
 export interface CreateTakosMobileChatMessageInput {
   readonly session: MobileSession;
   readonly content: string;
   readonly spaceId?: string;
   readonly threadId?: string;
+  readonly messageId?: string;
+  readonly resume?: TakosMobileChatSendProgress;
+  readonly onProgress?: (progress: TakosMobileChatSendProgress) => void;
   readonly locale?: "ja" | "en";
   readonly model?: string;
   readonly fetch?: FetchLike;
@@ -155,6 +186,7 @@ export async function loadTakosMobileThreadMessages(
     threadId,
     limit,
     offset,
+    fullText: input.fullText,
   });
   if (!input.latest) return firstPage;
   const latestOffset = Math.max(0, firstPage.total - limit);
@@ -163,6 +195,7 @@ export async function loadTakosMobileThreadMessages(
     threadId,
     limit,
     offset: latestOffset,
+    fullText: input.fullText,
   });
 }
 
@@ -174,6 +207,7 @@ export async function loadTakosMobileThreadTranscript(
     threadId: input.threadId,
     limit: input.limit ?? defaultTranscriptMessageLimit,
     latest: true,
+    fullText: true,
     fetch: input.fetch,
   });
 }
@@ -194,42 +228,101 @@ export async function createTakosMobileChatMessage(
     fetch: input.fetch,
   });
   const spaceId =
-    input.spaceId?.trim() || (await resolveDefaultSpaceId(client.json));
-  const locale = input.locale ?? detectLocale();
-  const model = input.model ?? (await resolveSpaceModel(client.json, spaceId));
-  const threadId =
-    input.threadId?.trim() ||
-    (await createMobileChatThread(client.json, {
-      content,
-      locale,
+    input.resume?.spaceId?.trim() ||
+    input.spaceId?.trim() ||
+    (await resolveDefaultSpaceId(client.json));
+  const locale = input.resume?.locale ?? input.locale ?? detectLocale();
+  const model =
+    input.resume?.model?.trim() ||
+    input.model ||
+    (await resolveSpaceModel(client.json, spaceId));
+  let threadId = input.resume?.threadId?.trim() || input.threadId?.trim();
+  if (!threadId) {
+    try {
+      threadId = await createMobileChatThread(client.json, {
+        content,
+        locale,
+        spaceId,
+      });
+    } catch (error) {
+      throw new TakosMobileChatSendError(
+        error instanceof Error ? error.message : "Failed to create chat thread.",
+        "thread",
+        { spaceId, locale, model },
+        { cause: error },
+      );
+    }
+    input.onProgress?.({ spaceId, threadId, locale, model });
+  }
+
+  const resumedMessageId =
+    input.resume?.messageId?.trim() || input.messageId?.trim();
+  const alreadySentMessage = Boolean(
+    input.resume?.messageSent || resumedMessageId,
+  );
+  let messageId = resumedMessageId;
+  if (!alreadySentMessage) {
+    try {
+      const messageResponse = await client.json<CreateMessageResponse>(
+        `/api/threads/${encodePathSegment(threadId)}/messages`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ role: "user", content }),
+        },
+      );
+      messageId = mobileOptionalText(messageResponse.message?.id);
+    } catch (error) {
+      throw new TakosMobileChatSendError(
+        error instanceof Error ? error.message : "Failed to send chat message.",
+        "message",
+        { spaceId, threadId, locale, model },
+        { cause: error },
+      );
+    }
+    input.onProgress?.({
       spaceId,
-    }));
+      threadId,
+      ...(messageId ? { messageId } : {}),
+      messageSent: true,
+      locale,
+      model,
+    });
+  }
 
-  const messageResponse = await client.json<CreateMessageResponse>(
-    `/api/threads/${encodePathSegment(threadId)}/messages`,
-    {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
+  let runResponse: CreateRunResponse;
+  try {
+    runResponse = await client.json<CreateRunResponse>(
+      `/api/threads/${encodePathSegment(threadId)}/runs`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          agent_type: "default",
+          model,
+          input: { locale },
+        }),
       },
-      body: JSON.stringify({ role: "user", content }),
-    },
-  );
-
-  const runResponse = await client.json<CreateRunResponse>(
-    `/api/threads/${encodePathSegment(threadId)}/runs`,
-    {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        agent_type: "default",
+    );
+  } catch (error) {
+    throw new TakosMobileChatSendError(
+      error instanceof Error ? error.message : "Failed to start chat run.",
+      "run",
+      {
+        spaceId,
+        threadId,
+        ...(messageId ? { messageId } : {}),
+        messageSent: true,
+        locale,
         model,
-        input: { locale },
-      }),
-    },
-  );
+      },
+      { cause: error },
+    );
+  }
 
   return {
     spaceId,
@@ -237,7 +330,7 @@ export async function createTakosMobileChatMessage(
     routePath: `/chat/${encodePathSegment(spaceId)}/${encodePathSegment(
       threadId,
     )}`,
-    messageId: mobileOptionalText(messageResponse.message?.id),
+    messageId,
     runId: mobileOptionalText(runResponse.run?.id),
   };
 }
@@ -332,19 +425,25 @@ export async function watchTakosMobileRunEventStream(
     return { events: [], lastEventId, aborted: true };
   }
   const fetcher = input.fetch ?? globalThis.fetch.bind(globalThis);
+  const sseInit: RequestInit & { maxRedirections?: number } = {
+    headers: {
+      accept: "text/event-stream",
+      authorization: `${input.session.tokenType} ${input.session.accessToken}`,
+    },
+    redirect: "error",
+    maxRedirections: 0,
+    signal: input.signal,
+  };
   const response = await fetcher(
     hostEndpoint(
       input.session.hostUrl,
       `/api/runs/${encodePathSegment(runId)}/sse?last_event_id=${lastEventId}`,
     ),
-    {
-      headers: {
-        accept: "text/event-stream",
-        authorization: `${input.session.tokenType} ${input.session.accessToken}`,
-      },
-      signal: input.signal,
-    },
+    sseInit,
   );
+  if (response.status >= 300 && response.status < 400) {
+    throw new TypeError("Unexpected redirect response.");
+  }
   if (!response.ok) {
     throw new Error(`Mobile run stream failed: ${response.status}`);
   }
@@ -423,6 +522,7 @@ async function loadThreadMessagePage(
     readonly threadId: string;
     readonly limit: number;
     readonly offset: number;
+    readonly fullText?: boolean;
   },
 ): Promise<TakosMobileThreadMessagesPage> {
   const response = await json<ThreadMessagesResponse>(
@@ -432,7 +532,11 @@ async function loadThreadMessagePage(
   );
   const messages = Array.isArray(response.messages)
     ? response.messages
-        .map((message) => summarizeThreadMessage(message))
+        .map((message) =>
+          input.fullText
+            ? decodeFullThreadMessage(message)
+            : summarizeThreadMessage(message),
+        )
         .filter((message): message is TakosMobileThreadMessagePreview =>
           Boolean(message),
         )
@@ -532,14 +636,29 @@ function isDefaultSpace(space: unknown): boolean {
 function summarizeThreadMessage(
   message: unknown,
 ): TakosMobileThreadMessagePreview | undefined {
+  return decodeThreadMessage(message, false);
+}
+
+function decodeFullThreadMessage(
+  message: unknown,
+): TakosMobileThreadMessagePreview | undefined {
+  return decodeThreadMessage(message, true);
+}
+
+function decodeThreadMessage(
+  message: unknown,
+  fullText: boolean,
+): TakosMobileThreadMessagePreview | undefined {
   if (!message || typeof message !== "object") return undefined;
   const record = message as Record<string, unknown>;
   const role =
     record.role === "user" || record.role === "assistant"
       ? record.role
       : undefined;
-  const content = mobileOptionalText(record.content);
-  if (!role || !content) return undefined;
+  const rawContent =
+    typeof record.content === "string" ? record.content : undefined;
+  const trimmedContent = rawContent?.trim();
+  if (!role || !rawContent || !trimmedContent) return undefined;
   return {
     id: mobileOptionalText(record.id),
     sequence:
@@ -547,7 +666,9 @@ function summarizeThreadMessage(
         ? Math.trunc(record.sequence)
         : undefined,
     role,
-    text: content.replace(/\s+/g, " ").slice(0, 140),
+    text: fullText
+      ? rawContent.replace(/\r\n?/g, "\n")
+      : trimmedContent.replace(/\s+/g, " ").slice(0, 140),
     createdAt: mobileOptionalText(record.created_at),
   };
 }

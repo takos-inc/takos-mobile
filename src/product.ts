@@ -13,9 +13,8 @@ export const productAdapter: MobileProductAdapter = {
   },
   urlPlaceholder: "https://workspace.example.com",
   primaryActionLabel: "Connect to Takos",
-  // Takos brand red, kept equal to the `theme-color` the Takos web app
-  // declares in `takos/web/index.html`.
-  accentColor: "#E53935",
+  // WCAG AA normal-text-compliant Takos crimson (5.62:1 vs #ffffff, 5.27:1 vs #f7f8f4).
+  accentColor: "#C62828",
   mobileScheme: "takos",
   // A link for another saved host shows it and waits for the user to switch;
   // it never changes the account in use by itself.

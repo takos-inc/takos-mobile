@@ -25,20 +25,53 @@ const defaultAdapters: TakosMobilePushTauriAdapters = {
 export function createTakosMobilePushPluginModule(
   adapters: TakosMobilePushTauriAdapters = defaultAdapters,
 ): TauriMobilePushPluginModule {
+  let sessionEpoch = 0;
+  let sessionActivitySeq = 0;
+  const latestListenerSeq = new Map<PushEventName, number>();
+  const getSessionEpoch = () => sessionEpoch;
+  const claimListenerSeq = (event: PushEventName) => {
+    sessionActivitySeq += 1;
+    const next = (latestListenerSeq.get(event) ?? 0) + 1;
+    latestListenerSeq.set(event, next);
+    return next;
+  };
+  const isLatestListenerSeq = (event: PushEventName, seq: number) =>
+    latestListenerSeq.get(event) === seq;
+
   return {
     async requestPermission() {
+      const startedEpoch = sessionEpoch;
+      sessionActivitySeq += 1;
       const result = await adapters.invoke<unknown>(
         `${COMMAND_PREFIX}request_permission`,
       );
+      if (sessionEpoch !== startedEpoch) {
+        // Sign-out occurred while the permission prompt was pending; do not
+        // return granted so the stale caller cannot proceed to getToken().
+        return { granted: false };
+      }
       return { granted: readGranted(result) };
     },
     async getToken() {
+      const startedEpoch = sessionEpoch;
+      const tokenActivitySeq = ++sessionActivitySeq;
       const result = await adapters.invoke<unknown>(
         `${COMMAND_PREFIX}get_token`,
       );
+      if (sessionEpoch !== startedEpoch) {
+        // Only run corrective native unregister if no newer session activity
+        // (permission, listener activation, or token request) started since.
+        if (sessionActivitySeq === tokenActivitySeq) {
+          await adapters
+            .invoke(`${COMMAND_PREFIX}unregister`)
+            .catch(() => undefined);
+        }
+        throw new Error("Mobile push registration was cancelled by sign-out.");
+      }
       return readToken(result);
     },
     async unregister() {
+      sessionEpoch += 1;
       await adapters.invoke(`${COMMAND_PREFIX}unregister`);
     },
     async onNotificationReceived(handler) {
@@ -46,6 +79,7 @@ export function createTakosMobilePushPluginModule(
         adapters,
         "notification-received",
         handler,
+        { getSessionEpoch, claimListenerSeq, isLatestListenerSeq },
       );
     },
     async onNotificationTapped(handler) {
@@ -53,10 +87,15 @@ export function createTakosMobilePushPluginModule(
         adapters,
         "notification-tapped",
         handler,
+        { getSessionEpoch, claimListenerSeq, isLatestListenerSeq },
       );
     },
     async onTokenRefresh(handler) {
-      return await addActivatedListener(adapters, "token-refresh", handler);
+      return await addActivatedListener(adapters, "token-refresh", handler, {
+        getSessionEpoch,
+        claimListenerSeq,
+        isLatestListenerSeq,
+      });
     },
   };
 }
@@ -69,31 +108,116 @@ async function addActivatedListener<
   adapters: TakosMobilePushTauriAdapters,
   event: PushEventName,
   handler: (payload: Payload) => void,
+  lifecycle: {
+    readonly getSessionEpoch: () => number;
+    readonly claimListenerSeq: (event: PushEventName) => number;
+    readonly isLatestListenerSeq: (event: PushEventName, seq: number) => boolean;
+  },
 ): Promise<{ readonly unregister: () => Promise<void> }> {
+  const startedEpoch = lifecycle.getSessionEpoch();
+  const listenerSeq = lifecycle.claimListenerSeq(event);
+  let active = true;
   const listener = await adapters.addPluginListener<Payload>(
     PLUGIN_NAME,
     event,
-    handler,
+    (payload) => {
+      if (!active || lifecycle.getSessionEpoch() !== startedEpoch) return;
+      handler(payload);
+    },
   );
+  // If sign-out (`unregister()`) ran while addPluginListener was in flight,
+  // never call activate_event (which would clear sign-out suppression!).
+  if (lifecycle.getSessionEpoch() !== startedEpoch) {
+    active = false;
+    await unregisterListenerWithRetry(listener).catch(() => undefined);
+    return {
+      async unregister() {
+        // Already torn down due to intervening sign-out.
+      },
+    };
+  }
   try {
     await setEventActive(adapters, event, true);
   } catch (error) {
+    active = false;
     try {
       await unregisterListenerWithRetry(listener);
     } catch {
       // Preserve the activation failure while still attempting native cleanup.
     }
-    await deactivateEventWithRetry(adapters, event).catch(() => undefined);
+    if (lifecycle.isLatestListenerSeq(event, listenerSeq)) {
+      await deactivateEventWithRetry(adapters, event, () =>
+        lifecycle.isLatestListenerSeq(event, listenerSeq),
+      ).catch(() => undefined);
+    }
     throw error;
   }
+  // If sign-out ran while activate_event was in flight, release the listener
+  // and restore native suppression ONLY if no newer session claimed this event.
+  if (lifecycle.getSessionEpoch() !== startedEpoch) {
+    active = false;
+    await unregisterListenerWithRetry(listener).catch(() => undefined);
+    if (lifecycle.isLatestListenerSeq(event, listenerSeq)) {
+      await deactivateEventWithRetry(adapters, event, () =>
+        lifecycle.isLatestListenerSeq(event, listenerSeq),
+      ).catch(() => undefined);
+    }
+    return {
+      async unregister() {
+        // Already torn down due to intervening sign-out.
+      },
+    };
+  }
 
-  let registered = true;
+  let listenerUnregistered = false;
+  let eventDeactivated = false;
+  let inFlightUnregister: Promise<void> | undefined;
   return {
     async unregister() {
-      if (!registered) return;
-      await unregisterListenerWithRetry(listener);
-      registered = false;
-      await deactivateEventWithRetry(adapters, event);
+      active = false;
+      if (listenerUnregistered && eventDeactivated) {
+        return;
+      }
+      if (inFlightUnregister) {
+        await inFlightUnregister;
+        return;
+      }
+      const attempt = (async () => {
+        let firstError: unknown;
+        if (!listenerUnregistered) {
+          try {
+            await unregisterListenerWithRetry(listener);
+            listenerUnregistered = true;
+          } catch (error) {
+            firstError = error;
+          }
+        }
+        if (!eventDeactivated) {
+          if (!lifecycle.isLatestListenerSeq(event, listenerSeq)) {
+            eventDeactivated = true;
+          } else {
+            try {
+              await deactivateEventWithRetry(adapters, event, () =>
+                lifecycle.isLatestListenerSeq(event, listenerSeq),
+              );
+              eventDeactivated = true;
+            } catch (error) {
+              if (firstError === undefined) firstError = error;
+            }
+          }
+        }
+        if (firstError !== undefined) {
+          throw firstError;
+        }
+      })();
+      inFlightUnregister = attempt;
+      try {
+        await attempt;
+      } finally {
+        if (inFlightUnregister === attempt) {
+          inFlightUnregister = undefined;
+        }
+      }
     },
   };
 }
@@ -101,14 +225,21 @@ async function addActivatedListener<
 async function deactivateEventWithRetry(
   adapters: TakosMobilePushTauriAdapters,
   event: PushEventName,
+  shouldContinue: () => boolean = () => true,
 ): Promise<void> {
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (!shouldContinue()) {
+      return;
+    }
     try {
       await setEventActive(adapters, event, false);
       return;
     } catch (error) {
       lastError = error;
+      if (!shouldContinue()) {
+        return;
+      }
     }
   }
   throw lastError;

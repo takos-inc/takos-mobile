@@ -1,34 +1,72 @@
 package jp.takos.mobile.push
 
 import app.tauri.plugin.JSObject
+import java.util.Collections
+import java.util.WeakHashMap
 
 internal const val EVENT_NOTIFICATION_RECEIVED = "notification-received"
 internal const val EVENT_NOTIFICATION_TAPPED = "notification-tapped"
 internal const val EVENT_TOKEN_REFRESH = "token-refresh"
 
 private const val MAX_PENDING_EVENTS = 32
+private val ALL_PUSH_EVENTS = setOf(
+    EVENT_NOTIFICATION_RECEIVED,
+    EVENT_NOTIFICATION_TAPPED,
+    EVENT_TOKEN_REFRESH,
+)
 
 internal object MobilePushRuntime {
-    private val activatedEvents = mutableSetOf<String>()
+    // Track listener activation per MobilePushPlugin instance so both retained
+    // and replaced plugins queue launch notification taps across Activity
+    // recreation until the WebView activates its listener, while preserving
+    // explicit sign-out suppression until a new session calls activate().
+    private val pluginActivatedEvents =
+        WeakHashMap<MobilePushPlugin, MutableSet<String>>()
+    private val retiredPlugins: MutableSet<MobilePushPlugin> =
+        Collections.newSetFromMap(WeakHashMap())
+    private val suppressedEvents = mutableSetOf<String>()
     private val pendingEvents = mutableMapOf<String, ArrayDeque<JSObject>>()
     private var plugin: MobilePushPlugin? = null
+    private var lastAttachedPlugin: MobilePushPlugin? = null
     private var registrationEnabled = false
     private var registrationGeneration = 0L
 
     @Synchronized
     fun beginRegistration(): Long {
-        if (!registrationEnabled) registrationGeneration += 1
+        // Every registration attempt gets a distinct generation so a late
+        // failure from a timed-out attempt cannot disable a newer registration.
+        registrationGeneration += 1
         registrationEnabled = true
         return registrationGeneration
     }
 
     @Synchronized
-    fun disableRegistration(): Long {
+    fun disableRegistration(suppressSessionEvents: Boolean = true): Long {
+        registrationEnabled = false
+        registrationGeneration += 1
+        if (suppressSessionEvents) {
+            pendingEvents.clear()
+            pluginActivatedEvents.values.forEach { it.clear() }
+            suppressedEvents.addAll(ALL_PUSH_EVENTS)
+        } else {
+            pendingEvents.remove(EVENT_TOKEN_REFRESH)
+        }
+        return registrationGeneration
+    }
+
+    @Synchronized
+    fun disableRegistrationIfCurrent(generation: Long): Boolean {
+        if (!registrationEnabled || registrationGeneration != generation) {
+            return false
+        }
         registrationEnabled = false
         registrationGeneration += 1
         pendingEvents.remove(EVENT_TOKEN_REFRESH)
-        return registrationGeneration
+        return true
     }
+
+    @Synchronized
+    fun currentRegistrationGeneration(): Long = registrationGeneration
 
     @Synchronized
     fun isRegistrationCurrent(generation: Long): Boolean =
@@ -42,23 +80,47 @@ internal object MobilePushRuntime {
         registrationEnabled && registrationGeneration != generation
 
     @Synchronized
-    fun attach(next: MobilePushPlugin) {
+    fun isRetired(candidate: MobilePushPlugin): Boolean =
+        candidate in retiredPlugins
+
+    @Synchronized
+    fun attach(next: MobilePushPlugin, resetListeners: Boolean = false) {
+        if (next in retiredPlugins) return
+        val previous = plugin ?: lastAttachedPlugin
+        if (previous != null && previous !== next) {
+            retiredPlugins.add(previous)
+            pluginActivatedEvents.remove(previous)
+        }
+        lastAttachedPlugin = next
+        if (plugin === next) {
+            if (resetListeners) {
+                pluginActivatedEvents[next] = mutableSetOf()
+            }
+            return
+        }
         plugin = next
+        pluginActivatedEvents[next] = mutableSetOf()
     }
 
     @Synchronized
     fun detach(current: MobilePushPlugin) {
+        pluginActivatedEvents.remove(current)
         if (plugin === current) plugin = null
     }
 
     fun publish(event: String, payload: JSObject) {
         val target = synchronized(this) {
-            val current = plugin
-            if (event in activatedEvents) {
-                current
-            } else {
-                enqueue(event, payload)
+            if (event in suppressedEvents) {
                 null
+            } else {
+                val current = plugin
+                val activatedEvents = current?.let { pluginActivatedEvents[it] }
+                if (activatedEvents != null && event in activatedEvents) {
+                    current
+                } else {
+                    enqueue(event, payload)
+                    null
+                }
             }
         }
         target?.emit(event, payload)
@@ -66,7 +128,15 @@ internal object MobilePushRuntime {
 
     fun activate(event: String, current: MobilePushPlugin) {
         val pending = synchronized(this) {
-            plugin = current
+            // Only the currently attached plugin instance may activate events
+            // or drain pending notifications; detached or superseded plugins
+            // cannot reclaim dispatch during the destroy-to-create gap.
+            if (plugin !== current) {
+                return@synchronized emptyList<JSObject>()
+            }
+            suppressedEvents.remove(event)
+            val activatedEvents =
+                pluginActivatedEvents.getOrPut(current) { mutableSetOf() }
             activatedEvents.add(event)
             pendingEvents.remove(event)?.toList().orEmpty()
         }
@@ -74,11 +144,15 @@ internal object MobilePushRuntime {
     }
 
     @Synchronized
-    fun deactivate(event: String) {
-        // Tauri's listener registry is authoritative. Keep this event behind
-        // the activation barrier so events from a signed-out session are
-        // dropped instead of being flushed into the next session.
-        activatedEvents.add(event)
+    fun deactivate(event: String, current: MobilePushPlugin) {
+        // Ignore teardown calls from a detached or previously replaced plugin
+        // instance so they cannot suppress or discard events queued for the
+        // replacement Activity.
+        if (plugin !== current) return
+        // Suppress this event across detach and Activity recreation until a
+        // subsequent session explicitly activates it again.
+        pluginActivatedEvents[current]?.remove(event)
+        suppressedEvents.add(event)
         pendingEvents.remove(event)
     }
 

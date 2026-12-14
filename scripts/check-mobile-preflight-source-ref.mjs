@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const takosRoot = fileURLToPath(new URL("..", import.meta.url));
+const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40}$/u;
 
 export const REQUIRED_MOBILE_KIT_PATHS = Object.freeze([
   "scripts/init-tauri-mobile-native.mjs",
@@ -14,26 +15,41 @@ export const REQUIRED_MOBILE_KIT_PATHS = Object.freeze([
 ]);
 
 export function extractPinnedMobileKitSourceRef(workflowSource) {
-  return (
-    workflowSource.match(/MOBILE_KIT_SOURCE_REF:[^\n]*'([0-9a-f]{40})'/u)?.[1] ??
-    null
+  const match = workflowSource.match(
+    /^[ \t]*MOBILE_KIT_SOURCE_REF:[ \t]*(?:(?<outerQuote>["']?)\$\{\{[ \t]*inputs\.[A-Za-z0-9_]+[ \t]*\|\|[ \t]*(?<exprQuote>["'])(?<exprSha>[0-9a-f]{40})\k<exprQuote>[ \t]*\}\}\k<outerQuote>|(?<bareQuote>["']?)(?<bareSha>[0-9a-f]{40})\k<bareQuote>)[ \t]*(?:#[^\n]*)?$/mu,
   );
+  return match?.groups?.exprSha ?? match?.groups?.bareSha ?? null;
 }
 
 export function buildMobilePreflightSourceRefStatus({
   pinnedRef,
+  overrideRef,
   mobileKitHead,
   dirtyMobileKitEntries = [],
   missingFromWorkingTree = [],
   missingFromHead = [],
   missingFromPinnedRef = [],
 }) {
+  const normalizedOverride =
+    typeof overrideRef === "string" && overrideRef.trim()
+      ? overrideRef.trim()
+      : null;
   const reasons = [];
-  if (pinnedRef !== mobileKitHead) {
+  if (normalizedOverride && !FULL_COMMIT_SHA_RE.test(normalizedOverride)) {
     reasons.push({
-      id: "pin_drift",
-      detail: `workflow pin ${pinnedRef} does not match checked-out mobile-kit HEAD ${mobileKitHead}`,
+      id: "invalid_override_ref",
+      detail: `workflow override ${normalizedOverride} is not an immutable 40-character commit`,
     });
+  } else {
+    const expectedRef = normalizedOverride ?? pinnedRef;
+    if (expectedRef !== mobileKitHead) {
+      reasons.push({
+        id: "pin_drift",
+        detail: normalizedOverride
+          ? `workflow override ${normalizedOverride} does not match checked-out mobile-kit HEAD ${mobileKitHead}`
+          : `workflow pin ${pinnedRef} does not match checked-out mobile-kit HEAD ${mobileKitHead}`,
+      });
+    }
   }
   if (dirtyMobileKitEntries.length > 0) {
     reasons.push({
@@ -56,7 +72,9 @@ export function buildMobilePreflightSourceRefStatus({
   if (missingFromPinnedRef.length > 0) {
     reasons.push({
       id: "pin_missing_required_paths",
-      detail: `workflow pin does not contain ${missingFromPinnedRef.join(", ")}`,
+      detail: normalizedOverride
+        ? `workflow override does not contain ${missingFromPinnedRef.join(", ")}`
+        : `workflow pin does not contain ${missingFromPinnedRef.join(", ")}`,
     });
   }
 
@@ -71,6 +89,7 @@ export function buildMobilePreflightSourceRefStatus({
       requiredProof: "successful-hosted-actions-checkout",
     },
     pinnedRef,
+    ...(normalizedOverride ? { overrideRef: normalizedOverride } : {}),
     mobileKitHead,
     requiredPaths: [...REQUIRED_MOBILE_KIT_PATHS],
     blockers: localParityReady
@@ -96,6 +115,7 @@ export function inspectMobilePreflightSourceRef({
     ".github/workflows/mobile-native-preflight.yml",
   ),
   mobileKitDir = resolve(takosRoot, "..", "mobile-kit"),
+  overrideRef = process.env.MOBILE_KIT_SOURCE_REF_OVERRIDE,
 } = {}) {
   if (!existsSync(workflowPath)) {
     throw new Error(
@@ -117,6 +137,15 @@ export function inspectMobilePreflightSourceRef({
     );
   }
 
+  const normalizedOverride =
+    typeof overrideRef === "string" && overrideRef.trim()
+      ? overrideRef.trim()
+      : null;
+  const effectiveRef =
+    normalizedOverride && FULL_COMMIT_SHA_RE.test(normalizedOverride)
+      ? normalizedOverride
+      : pinnedRef;
+
   const mobileKitHead = git(mobileKitDir, ["rev-parse", "HEAD"]);
   const dirtyMobileKitEntries = git(mobileKitDir, [
     "status",
@@ -133,11 +162,12 @@ export function inspectMobilePreflightSourceRef({
     (relativePath) => !gitObjectExists(mobileKitDir, mobileKitHead, relativePath),
   );
   const missingFromPinnedRef = REQUIRED_MOBILE_KIT_PATHS.filter(
-    (relativePath) => !gitObjectExists(mobileKitDir, pinnedRef, relativePath),
+    (relativePath) => !gitObjectExists(mobileKitDir, effectiveRef, relativePath),
   );
 
   return buildMobilePreflightSourceRefStatus({
     pinnedRef,
+    overrideRef: normalizedOverride,
     mobileKitHead,
     dirtyMobileKitEntries,
     missingFromWorkingTree,
@@ -176,13 +206,19 @@ function parseArgs(argv) {
       parsed.json = true;
       continue;
     }
-    if (arg === "--workflow" || arg === "--mobile-kit-dir") {
+    if (
+      arg === "--workflow" ||
+      arg === "--mobile-kit-dir" ||
+      arg === "--override-ref"
+    ) {
       const value = argv[index + 1];
       if (!value) throw new Error(`${arg} requires a value.`);
-      parsed[arg === "--workflow" ? "workflowPath" : "mobileKitDir"] = resolve(
-        process.cwd(),
-        value,
-      );
+      if (arg === "--override-ref") {
+        parsed.overrideRef = value;
+      } else {
+        parsed[arg === "--workflow" ? "workflowPath" : "mobileKitDir"] =
+          resolve(process.cwd(), value);
+      }
       index += 1;
       continue;
     }
@@ -193,8 +229,9 @@ function parseArgs(argv) {
 
 function printHuman(report) {
   if (report.localParityReady) {
+    const activeRef = report.overrideRef ?? report.pinnedRef;
     console.log(
-      `OK ${report.status}: mobile native preflight source ref ${report.pinnedRef} matches the local committed standalone mobile-kit.`,
+      `OK ${report.status}: mobile native preflight source ref ${activeRef} matches the local committed standalone mobile-kit.`,
     );
     console.log(
       "NOTE remote-reachability: not checked by this offline gate; require the hosted workflow's public mobile-kit actions/checkout to succeed.",
@@ -204,6 +241,9 @@ function printHuman(report) {
   const blocker = report.blockers[0];
   console.error(`BLOCK ${report.status}: ${blocker.label}`);
   console.error(`  workflow pin: ${report.pinnedRef}`);
+  if (report.overrideRef) {
+    console.error(`  workflow override: ${report.overrideRef}`);
+  }
   console.error(`  mobile-kit HEAD: ${report.mobileKitHead}`);
   for (const reason of blocker.reasons) {
     console.error(`  - ${reason.id}: ${reason.detail}`);

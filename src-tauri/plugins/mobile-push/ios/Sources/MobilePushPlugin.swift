@@ -1,6 +1,5 @@
 import Foundation
 import ObjectiveC
-import Security
 import Tauri
 import UIKit
 import UserNotifications
@@ -111,9 +110,22 @@ private final class PushNotificationCenterDelegate: NSObject,
     ) {
         if notification.request.trigger?.isKind(
             of: UNPushNotificationTrigger.self) == true {
+            if MobilePushPlugin.instance?.isSessionPushSuppressed() == true {
+                completionHandler([])
+                return
+            }
             MobilePushPlugin.instance?.publishNotification(
                 event: notificationReceivedEvent,
                 content: notification.request.content)
+            // Handle remote APNs foreground presentation directly rather than
+            // forwarding to tauri-plugin-notification, which suppresses remote
+            // notifications with completionHandler([]).
+            if #available(iOS 14.0, *) {
+                completionHandler([.banner, .list, .sound, .badge])
+            } else {
+                completionHandler([.alert, .sound, .badge])
+            }
+            return
         }
         if let forwarded = forwardedDelegate,
            forwarded.responds(
@@ -142,6 +154,8 @@ private final class PushNotificationCenterDelegate: NSObject,
             MobilePushPlugin.instance?.publishNotification(
                 event: notificationTappedEvent,
                 content: response.notification.request.content)
+            completionHandler()
+            return
         }
         if let forwarded = forwardedDelegate,
            forwarded.responds(
@@ -163,6 +177,7 @@ public final class MobilePushPlugin: Plugin {
 
     private let stateLock = NSLock()
     private var activatedEvents: Set<String> = []
+    private var suppressedEvents: Set<String> = []
     private var pendingEvents: [String: [JSObject]] = [:]
     private var currentToken: String?
     private var pendingTokenInvokes: [Invoke] = []
@@ -222,7 +237,11 @@ public final class MobilePushPlugin: Plugin {
             self.currentToken = nil
             pending = self.pendingTokenInvokes
             self.pendingTokenInvokes.removeAll()
-            self.pendingEvents.removeValue(forKey: tokenRefreshEvent)
+            // Explicitly clear and suppress all session-scoped pending events
+            // on sign-out even if JS listeners were never activated yet.
+            self.pendingEvents.removeAll()
+            self.activatedEvents.removeAll()
+            self.suppressedEvents.formUnion(allowedEvents)
             self.stateLock.unlock()
             UIApplication.shared.unregisterForRemoteNotifications()
             for pendingInvoke in pending {
@@ -240,6 +259,7 @@ public final class MobilePushPlugin: Plugin {
         }
         let pending: [JSObject]
         stateLock.lock()
+        suppressedEvents.remove(request.event)
         activatedEvents.insert(request.event)
         pending = pendingEvents.removeValue(forKey: request.event) ?? []
         stateLock.unlock()
@@ -256,13 +276,21 @@ public final class MobilePushPlugin: Plugin {
             return
         }
         stateLock.lock()
-        // Tauri's native listener registry is authoritative. Once JS has
-        // installed a listener for an event, never queue that event for a
-        // later account/session after the listener is removed.
-        activatedEvents.insert(request.event)
+        // Suppress this event after listener teardown so notifications from a
+        // signed-out session are dropped instead of being queued for the next
+        // account/session.
+        activatedEvents.remove(request.event)
+        suppressedEvents.insert(request.event)
         pendingEvents.removeValue(forKey: request.event)
         stateLock.unlock()
         invoke.resolve()
+    }
+
+    fileprivate func isSessionPushSuppressed() -> Bool {
+        stateLock.lock()
+        let suppressed = suppressedEvents.contains(notificationReceivedEvent)
+        stateLock.unlock()
+        return suppressed
     }
 
     fileprivate func didRegisterForRemoteNotifications(_ data: Data) {
@@ -365,8 +393,9 @@ public final class MobilePushPlugin: Plugin {
     private func publish(event: String, payload: JSObject) {
         let shouldTrigger: Bool
         stateLock.lock()
-        shouldTrigger = activatedEvents.contains(event)
-        if !shouldTrigger {
+        let isSuppressed = suppressedEvents.contains(event)
+        shouldTrigger = !isSuppressed && activatedEvents.contains(event)
+        if !isSuppressed && !shouldTrigger {
             var queue = pendingEvents[event] ?? []
             if event == tokenRefreshEvent { queue.removeAll() }
             if queue.count >= maximumPendingEvents {
@@ -408,12 +437,28 @@ private func coercePushValue(_ value: Any) -> JSValue? {
 }
 
 private func apnsEnvironment() -> String? {
-    guard let task = SecTaskCreateFromSelf(nil),
-          let value = SecTaskCopyValueForEntitlement(
-              task, "aps-environment" as CFString, nil) as? String else {
-        return nil
+    if let url = Bundle.main.url(
+           forResource: "embedded", withExtension: "mobileprovision"),
+       let data = try? Data(contentsOf: url),
+       let start = data.range(of: Data("<?xml".utf8)),
+       let end = data.range(
+           of: Data("</plist>".utf8), in: start.lowerBound..<data.endIndex),
+       let plist = (try? PropertyListSerialization.propertyList(
+           from: data.subdata(in: start.lowerBound..<end.upperBound),
+           format: nil)) as? [String: Any],
+       let entitlements = plist["Entitlements"] as? [String: Any],
+       let value = entitlements["aps-environment"] as? String {
+        return mapApnsEnvironment(value)
     }
-    switch value {
+    if let configured = Bundle.main.object(
+           forInfoDictionaryKey: "TakosApnsEnvironment") as? String {
+        return mapApnsEnvironment(configured)
+    }
+    return nil
+}
+
+private func mapApnsEnvironment(_ raw: String) -> String? {
+    switch raw {
     case "development":
         return "sandbox"
     case "production":

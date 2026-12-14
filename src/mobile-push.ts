@@ -25,6 +25,9 @@ const defaultAdapters: TakosMobilePushTauriAdapters = {
 export function createTakosMobilePushPluginModule(
   adapters: TakosMobilePushTauriAdapters = defaultAdapters,
 ): TauriMobilePushPluginModule {
+  let sessionEpoch = 0;
+  const getSessionEpoch = () => sessionEpoch;
+
   return {
     async requestPermission() {
       const result = await adapters.invoke<unknown>(
@@ -33,12 +36,18 @@ export function createTakosMobilePushPluginModule(
       return { granted: readGranted(result) };
     },
     async getToken() {
+      const startedEpoch = sessionEpoch;
       const result = await adapters.invoke<unknown>(
         `${COMMAND_PREFIX}get_token`,
       );
+      if (sessionEpoch !== startedEpoch) {
+        await adapters.invoke(`${COMMAND_PREFIX}unregister`).catch(() => undefined);
+        throw new Error("Mobile push registration was cancelled by sign-out.");
+      }
       return readToken(result);
     },
     async unregister() {
+      sessionEpoch += 1;
       await adapters.invoke(`${COMMAND_PREFIX}unregister`);
     },
     async onNotificationReceived(handler) {
@@ -46,6 +55,7 @@ export function createTakosMobilePushPluginModule(
         adapters,
         "notification-received",
         handler,
+        getSessionEpoch,
       );
     },
     async onNotificationTapped(handler) {
@@ -53,10 +63,16 @@ export function createTakosMobilePushPluginModule(
         adapters,
         "notification-tapped",
         handler,
+        getSessionEpoch,
       );
     },
     async onTokenRefresh(handler) {
-      return await addActivatedListener(adapters, "token-refresh", handler);
+      return await addActivatedListener(
+        adapters,
+        "token-refresh",
+        handler,
+        getSessionEpoch,
+      );
     },
   };
 }
@@ -69,16 +85,29 @@ async function addActivatedListener<
   adapters: TakosMobilePushTauriAdapters,
   event: PushEventName,
   handler: (payload: Payload) => void,
+  getSessionEpoch: () => number,
 ): Promise<{ readonly unregister: () => Promise<void> }> {
+  const startedEpoch = getSessionEpoch();
   let active = true;
   const listener = await adapters.addPluginListener<Payload>(
     PLUGIN_NAME,
     event,
     (payload) => {
-      if (!active) return;
+      if (!active || getSessionEpoch() !== startedEpoch) return;
       handler(payload);
     },
   );
+  // If sign-out (`unregister()`) ran while addPluginListener was in flight,
+  // never call activate_event (which would clear sign-out suppression!).
+  if (getSessionEpoch() !== startedEpoch) {
+    active = false;
+    await unregisterListenerWithRetry(listener).catch(() => undefined);
+    return {
+      async unregister() {
+        // Already torn down due to intervening sign-out.
+      },
+    };
+  }
   try {
     await setEventActive(adapters, event, true);
   } catch (error) {
@@ -90,6 +119,18 @@ async function addActivatedListener<
     }
     await deactivateEventWithRetry(adapters, event).catch(() => undefined);
     throw error;
+  }
+  // If sign-out ran while activate_event was in flight, immediately restore
+  // native suppression and release the listener.
+  if (getSessionEpoch() !== startedEpoch) {
+    active = false;
+    await unregisterListenerWithRetry(listener).catch(() => undefined);
+    await deactivateEventWithRetry(adapters, event).catch(() => undefined);
+    return {
+      async unregister() {
+        // Already torn down due to intervening sign-out.
+      },
+    };
   }
 
   let listenerUnregistered = false;

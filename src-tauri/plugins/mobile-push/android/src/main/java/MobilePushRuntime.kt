@@ -80,23 +80,15 @@ internal object MobilePushRuntime {
 
     @Synchronized
     fun attach(next: MobilePushPlugin) {
+        if (next in retiredPlugins) return
         val previous = plugin
-        if (previous != null && previous !== next) {
+        if (previous === next) return
+        if (previous != null) {
             retiredPlugins.add(previous)
             pluginActivatedEvents.remove(previous)
         }
-        retiredPlugins.remove(next)
         plugin = next
-        pluginActivatedEvents.getOrPut(next) { mutableSetOf() }
-    }
-
-    @Synchronized
-    fun ensureAttached(current: MobilePushPlugin) {
-        if (current in retiredPlugins) return
-        if (plugin == null) {
-            plugin = current
-            pluginActivatedEvents.getOrPut(current) { mutableSetOf() }
-        }
+        pluginActivatedEvents[next] = mutableSetOf()
     }
 
     @Synchronized
@@ -125,16 +117,12 @@ internal object MobilePushRuntime {
 
     fun activate(event: String, current: MobilePushPlugin) {
         val pending = synchronized(this) {
-            // Ignore activation from a plugin instance superseded by a newer
-            // instance, while allowing a retained singleton plugin to re-attach
-            // after Activity recreation (plugin == null).
-            if (current in retiredPlugins) {
+            // Only the currently attached plugin instance may activate events
+            // or drain pending notifications; detached or superseded plugins
+            // cannot reclaim dispatch during the destroy-to-create gap.
+            if (plugin !== current) {
                 return@synchronized emptyList<JSObject>()
             }
-            if (plugin != null && plugin !== current) {
-                return@synchronized emptyList<JSObject>()
-            }
-            plugin = current
             suppressedEvents.remove(event)
             val activatedEvents =
                 pluginActivatedEvents.getOrPut(current) { mutableSetOf() }
@@ -146,10 +134,10 @@ internal object MobilePushRuntime {
 
     @Synchronized
     fun deactivate(event: String, current: MobilePushPlugin) {
-        // Ignore teardown calls from a previously replaced plugin instance so
-        // they cannot suppress or discard events queued for the new Activity.
-        if (current in retiredPlugins) return
-        if (plugin != null && plugin !== current) return
+        // Ignore teardown calls from a detached or previously replaced plugin
+        // instance so they cannot suppress or discard events queued for the
+        // replacement Activity.
+        if (plugin !== current) return
         // Suppress this event across detach and Activity recreation until a
         // subsequent session explicitly activates it again.
         pluginActivatedEvents[current]?.remove(event)

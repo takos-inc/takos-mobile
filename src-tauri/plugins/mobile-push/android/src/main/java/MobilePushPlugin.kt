@@ -50,18 +50,29 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     override fun onNewIntent(intent: Intent) {
-        MobilePushRuntime.ensureAttached(this)
+        if (!currentActivity.isDestroyed && !currentActivity.isFinishing) {
+            MobilePushRuntime.attach(this)
+        }
         handleNotificationTap(intent)
     }
 
-    override fun onResume(activity: AppCompatActivity) {
+    override fun onRestart(activity: AppCompatActivity) {
         currentActivity = activity
-        MobilePushRuntime.ensureAttached(this)
+        MobilePushRuntime.attach(this)
         handleNotificationTap(activity.intent)
     }
 
+    override fun onResume() {
+        if (!currentActivity.isDestroyed && !currentActivity.isFinishing) {
+            MobilePushRuntime.attach(this)
+        }
+        handleNotificationTap(currentActivity.intent)
+    }
+
     override fun onDestroy(activity: AppCompatActivity) {
-        MobilePushRuntime.detach(this)
+        if (activity === currentActivity) {
+            MobilePushRuntime.detach(this)
+        }
     }
 
     @Command

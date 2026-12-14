@@ -248,6 +248,56 @@ test("Takos native push deduplicates concurrent unregister() calls", async () =>
   expect(deactivateCalls).toBe(1);
 });
 
+test("Takos native push prevents late listener activation or getToken from undoing sign-out suppression", async () => {
+  const invoked: string[] = [];
+  let listenerUnregistered = 0;
+  let releaseAddListener!: () => void;
+  let releaseGetToken!: () => void;
+
+  const module = createTakosMobilePushPluginModule({
+    invoke: (async (command: string) => {
+      invoked.push(command);
+      if (command === "plugin:mobile-push|get_token") {
+        await new Promise<void>((resolve) => {
+          releaseGetToken = resolve;
+        });
+        return { token: "late-token", provider: "apns", environment: "sandbox" };
+      }
+      return undefined;
+    }) as typeof invoke,
+    addPluginListener: (async () => {
+      await new Promise<void>((resolve) => {
+        releaseAddListener = resolve;
+      });
+      return listener(() => {
+        listenerUnregistered += 1;
+      });
+    }) as typeof addPluginListener,
+  });
+
+  // Start listener registration and getToken BEFORE sign-out.
+  const subPromise = module.onNotificationReceived!(() => undefined);
+  const tokenPromise = module.getToken();
+
+  // Sign-out completes while both are still in flight.
+  await module.unregister!();
+  expect(invoked).toContain("plugin:mobile-push|unregister");
+
+  // Delayed addPluginListener resolves AFTER sign-out: must NOT call activate_event!
+  releaseAddListener();
+  const handle = await subPromise;
+  await handle.unregister();
+  expect(invoked).not.toContain("plugin:mobile-push|activate_event");
+  expect(listenerUnregistered).toBe(1);
+
+  // Delayed getToken resolves AFTER sign-out: must reject and re-invoke unregister!
+  releaseGetToken();
+  await expect(tokenPromise).rejects.toThrow("cancelled by sign-out");
+  expect(
+    invoked.filter((command) => command === "plugin:mobile-push|unregister"),
+  ).toHaveLength(2);
+});
+
 test("iOS native push uses public-API APNs environment and foreground presentation without SecTask", () => {
   const source = readFileSync(
     new URL(
@@ -335,7 +385,7 @@ test("Android mobile-push plugin declares appcompat, Firebase BoM 34.19.0, and g
   // P2-Firebase: check FirebaseApp.getApps(currentActivity).isNotEmpty() and catch
   // IllegalStateException before posting timeouts in getToken() and unregister().
   expect(plugin).toContain("FirebaseApp.getApps(currentActivity).isNotEmpty()");
-  expect(plugin).toContain("override fun onResume(activity: AppCompatActivity)");
+  expect(plugin).toContain("override fun onRestart(activity: AppCompatActivity)");
   expect(plugin).toContain("catch (_: IllegalStateException)");
   const getTokenStart = plugin.indexOf("fun getToken(");
   const unregisterStart = plugin.indexOf("fun unregister(");
@@ -370,16 +420,15 @@ test("Android mobile-push plugin declares appcompat, Firebase BoM 34.19.0, and g
   // registration attempt gets an independent generation.
   expect(runtime).toContain("WeakHashMap<MobilePushPlugin, MutableSet<String>>");
   expect(runtime).toContain("retiredPlugins");
-  expect(runtime).toContain("fun ensureAttached(current: MobilePushPlugin)");
   expect(runtime).toContain("fun disableRegistrationIfCurrent(generation: Long): Boolean");
   expect(runtime).toContain("suppressedEvents.addAll(ALL_PUSH_EVENTS)");
   expect(runtime).toContain("private val suppressedEvents = mutableSetOf<String>()");
   expect(runtime).not.toContain("suppressedEvents.clear()");
   expect(runtime).toContain("fun deactivate(event: String, current: MobilePushPlugin)");
-  expect(runtime).toContain("if (current in retiredPlugins) return");
+  expect(runtime).toContain("if (plugin !== current) return");
   expect(runtime).toContain("return@synchronized emptyList<JSObject>()");
   expect(plugin).toContain("MobilePushRuntime.deactivate(event, this)");
-  expect(plugin).toContain("MobilePushRuntime.ensureAttached(this)");
+  expect(plugin).toContain("MobilePushRuntime.attach(this)");
 });
 
 test("native push token requests have an explicit timeout", () => {

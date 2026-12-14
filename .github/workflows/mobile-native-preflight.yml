@@ -178,6 +178,15 @@ jobs:
         run: bun run tauri:android:init -- --ci
         working-directory: takos-mobile
 
+      - name: Remove unreferenced Tauri template launcher vector drawables
+        shell: bash
+        working-directory: takos-mobile
+        run: |
+          set -euo pipefail
+          rm -f \
+            src-tauri/gen/android/app/src/main/res/drawable-v24/ic_launcher_foreground.xml \
+            src-tauri/gen/android/app/src/main/res/drawable/ic_launcher_background.xml
+
       - name: Add non-delivery Firebase compile fixture
         shell: bash
         working-directory: takos-mobile

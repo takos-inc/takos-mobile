@@ -298,6 +298,62 @@ test("Takos native push prevents late listener activation or getToken from undoi
   ).toHaveLength(2);
 });
 
+test("Takos native push guards delayed permission grant after sign-out and prevents stale getToken from unregistering a new session", async () => {
+  const invoked: string[] = [];
+  let releasePermission!: () => void;
+  let releaseOldToken!: () => void;
+  let getTokenCalls = 0;
+
+  const module = createTakosMobilePushPluginModule({
+    invoke: (async (command: string) => {
+      invoked.push(command);
+      if (command === "plugin:mobile-push|request_permission") {
+        await new Promise<void>((resolve) => {
+          releasePermission = resolve;
+        });
+        return { granted: true };
+      }
+      if (command === "plugin:mobile-push|get_token") {
+        getTokenCalls += 1;
+        if (getTokenCalls === 1) {
+          await new Promise<void>((resolve) => {
+            releaseOldToken = resolve;
+          });
+          return { token: "session-a-token", provider: "fcm", environment: "production" };
+        }
+        return { token: "session-b-token", provider: "fcm", environment: "production" };
+      }
+      return undefined;
+    }) as typeof invoke,
+    addPluginListener: (async () => listener()) as typeof addPluginListener,
+  });
+
+  // Session A starts permission prompt and getToken before sign-out.
+  const permPromise = module.requestPermission();
+  const oldTokenPromise = module.getToken();
+
+  // Session A signs out.
+  await module.unregister!();
+  expect(
+    invoked.filter((command) => command === "plugin:mobile-push|unregister"),
+  ).toHaveLength(1);
+
+  // Delayed permission grant from Session A must return granted=false after sign-out.
+  releasePermission();
+  expect(await permPromise).toEqual({ granted: false });
+
+  // Session B signs in and obtains its token.
+  const sessionBToken = await module.getToken();
+  expect(sessionBToken.token).toBe("session-b-token");
+
+  // Session A's old getToken finally resolves: must reject WITHOUT unregistering Session B!
+  releaseOldToken();
+  await expect(oldTokenPromise).rejects.toThrow("cancelled by sign-out");
+  expect(
+    invoked.filter((command) => command === "plugin:mobile-push|unregister"),
+  ).toHaveLength(1);
+});
+
 test("iOS native push uses public-API APNs environment and foreground presentation without SecTask", () => {
   const source = readFileSync(
     new URL(
@@ -385,6 +441,8 @@ test("Android mobile-push plugin declares appcompat, Firebase BoM 34.19.0, and g
   // P2-Firebase: check FirebaseApp.getApps(currentActivity).isNotEmpty() and catch
   // IllegalStateException before posting timeouts in getToken() and unregister().
   expect(plugin).toContain("FirebaseApp.getApps(currentActivity).isNotEmpty()");
+  expect(plugin).toContain("Application.ActivityLifecycleCallbacks");
+  expect(plugin).toContain("registerActivityLifecycleCallbacks");
   expect(plugin).toContain("override fun onRestart(activity: AppCompatActivity)");
   expect(plugin).toContain("catch (_: IllegalStateException)");
   const getTokenStart = plugin.indexOf("fun getToken(");

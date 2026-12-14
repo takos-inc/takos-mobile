@@ -2,8 +2,10 @@ package jp.takos.mobile.push
 
 import android.Manifest
 import android.app.Activity
+import android.app.Application
 import android.content.Intent
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.webkit.WebView
@@ -40,12 +42,73 @@ class PushEventRequest {
     ],
 )
 class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
+    private val hostActivityClass = activity.javaClass
+    private val lifecycleRegistered = AtomicBoolean(false)
+    @Volatile
     private var currentActivity: Activity = activity
+
+    private val activityLifecycleCallbacks =
+        object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityCreated(
+                next: Activity,
+                savedInstanceState: Bundle?,
+            ) {
+                if (MobilePushRuntime.isRetired(this@MobilePushPlugin)) {
+                    next.application.unregisterActivityLifecycleCallbacks(this)
+                    return
+                }
+                if (next.javaClass != hostActivityClass) return
+                val replacedActivity = next !== currentActivity
+                currentActivity = next
+                MobilePushRuntime.attach(
+                    this@MobilePushPlugin,
+                    resetListeners = replacedActivity,
+                )
+                handleNotificationTap(next.intent)
+            }
+
+            override fun onActivityStarted(next: Activity) {}
+
+            override fun onActivityResumed(next: Activity) {
+                if (MobilePushRuntime.isRetired(this@MobilePushPlugin)) {
+                    next.application.unregisterActivityLifecycleCallbacks(this)
+                    return
+                }
+                if (next.javaClass != hostActivityClass) return
+                val replacedActivity = next !== currentActivity
+                currentActivity = next
+                MobilePushRuntime.attach(
+                    this@MobilePushPlugin,
+                    resetListeners = replacedActivity,
+                )
+                handleNotificationTap(next.intent)
+            }
+
+            override fun onActivityPaused(next: Activity) {}
+
+            override fun onActivityStopped(next: Activity) {}
+
+            override fun onActivitySaveInstanceState(
+                next: Activity,
+                outState: Bundle,
+            ) {}
+
+            override fun onActivityDestroyed(destroyed: Activity) {
+                if (destroyed === currentActivity) {
+                    MobilePushRuntime.detach(this@MobilePushPlugin)
+                }
+            }
+        }
 
     override fun load(webView: WebView) {
         super.load(webView)
         (webView.context as? Activity)?.let { currentActivity = it }
-        MobilePushRuntime.attach(this)
+        if (lifecycleRegistered.compareAndSet(false, true)) {
+            currentActivity.application.registerActivityLifecycleCallbacks(
+                activityLifecycleCallbacks,
+            )
+        }
+        MobilePushRuntime.attach(this, resetListeners = true)
         handleNotificationTap(currentActivity.intent)
     }
 

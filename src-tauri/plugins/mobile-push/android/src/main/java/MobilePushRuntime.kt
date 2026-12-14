@@ -79,10 +79,19 @@ internal object MobilePushRuntime {
         registrationEnabled && registrationGeneration != generation
 
     @Synchronized
-    fun attach(next: MobilePushPlugin) {
+    fun isRetired(candidate: MobilePushPlugin): Boolean =
+        candidate in retiredPlugins
+
+    @Synchronized
+    fun attach(next: MobilePushPlugin, resetListeners: Boolean = false) {
         if (next in retiredPlugins) return
         val previous = plugin
-        if (previous === next) return
+        if (previous === next) {
+            if (resetListeners) {
+                pluginActivatedEvents[next] = mutableSetOf()
+            }
+            return
+        }
         if (previous != null) {
             retiredPlugins.add(previous)
             pluginActivatedEvents.remove(previous)

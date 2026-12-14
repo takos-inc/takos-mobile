@@ -206,24 +206,47 @@ export async function loadTakosMobileNotificationsPage(
   const response = await client.json<TakosNotificationsResponse>(
     `/api/notifications?${params.toString()}`,
   );
-  const notifications = Array.isArray(response.notifications)
+  const rawNotifications = Array.isArray(response.notifications)
     ? response.notifications
-        .map((notification) => summarizeTakosMobileNotification(notification))
-        .filter(
-          (notification): notification is TakosMobileNotificationPreview =>
-            Boolean(notification),
-        )
     : [];
-  const lastNotification = notifications[notifications.length - 1];
-  const nextCursor =
-    notifications.length === limit && lastNotification?.createdAt
-      ? {
-          before: lastNotification.createdAt,
-          beforeId: lastNotification.id,
-        }
-      : undefined;
+  const notifications = rawNotifications
+    .map((notification) => summarizeTakosMobileNotification(notification))
+    .filter(
+      (notification): notification is TakosMobileNotificationPreview =>
+        Boolean(notification),
+    );
+  const nextCursor = resolveRawNotificationPageCursor(
+    rawNotifications,
+    notifications,
+    limit,
+  );
 
   return { notifications, nextCursor };
+}
+
+export function resolveRawNotificationPageCursor(
+  rawNotifications: readonly unknown[],
+  filteredNotifications: readonly TakosMobileNotificationPreview[],
+  limit: number,
+): TakosMobileNotificationsCursor | undefined {
+  if (rawNotifications.length < limit) return undefined;
+  for (let index = rawNotifications.length - 1; index >= 0; index -= 1) {
+    const record = mobileRecord(rawNotifications[index]);
+    if (!record) continue;
+    const id = mobileOptionalText(record.id);
+    const createdAt = mobileOptionalText(record.created_at);
+    if (id && createdAt) {
+      return { before: createdAt, beforeId: id };
+    }
+  }
+  const lastFiltered = filteredNotifications[filteredNotifications.length - 1];
+  if (lastFiltered?.createdAt) {
+    return {
+      before: lastFiltered.createdAt,
+      beforeId: lastFiltered.id,
+    };
+  }
+  return undefined;
 }
 
 export async function markTakosMobileNotificationRead(

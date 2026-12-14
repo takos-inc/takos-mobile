@@ -140,7 +140,82 @@ test("Takos native push retries listener and native cleanup boundaries", async (
   expect(deactivateAttempts).toBe(2);
 });
 
-test("iOS native push keeps APNs tokens session-local and trusts the signed entitlement", () => {
+test("Takos native push does not leak push handle or deliver events after 2 failed unlisten calls", async () => {
+  let deliveredAfterUnregister = 0;
+  let emittedHandler: ((payload: unknown) => void) | undefined;
+  let unlistenCalls = 0;
+  let deactivateCalls = 0;
+  const module = createTakosMobilePushPluginModule({
+    invoke: (async (command: string) => {
+      if (command === "plugin:mobile-push|deactivate_event") {
+        deactivateCalls += 1;
+      }
+    }) as typeof invoke,
+    addPluginListener: (async <T>(
+      _plugin: string,
+      _event: string,
+      handler: (payload: T) => void,
+    ) => {
+      emittedHandler = handler as (payload: unknown) => void;
+      return listener(() => {
+        unlistenCalls += 1;
+        if (unlistenCalls <= 2) {
+          throw new Error("transient unlisten failure");
+        }
+      });
+    }) as typeof addPluginListener,
+  });
+
+  const subscription = await module.onNotificationReceived!(() => {
+    deliveredAfterUnregister += 1;
+  });
+
+  // First unregister fails both unlisten attempts, but still deactivates native
+  // event and immediately silences JS delivery while keeping custody for retry.
+  await expect(subscription.unregister()).rejects.toThrow(
+    "transient unlisten failure",
+  );
+  expect(unlistenCalls).toBe(2);
+  expect(deactivateCalls).toBe(1);
+
+  // Events delivered on the lingering listener after unregister must be dropped.
+  emittedHandler?.({ title: "Stale push", data: {} });
+  expect(deliveredAfterUnregister).toBe(0);
+
+  // Subsequent retry finishes releasing the listener without repeating deactivate.
+  await subscription.unregister();
+  expect(unlistenCalls).toBe(3);
+  expect(deactivateCalls).toBe(1);
+});
+
+test("Takos native push retries deactivate independently when listener already unregistered", async () => {
+  let unlistenCalls = 0;
+  let deactivateCalls = 0;
+  const module = createTakosMobilePushPluginModule({
+    invoke: (async (command: string) => {
+      if (command === "plugin:mobile-push|deactivate_event") {
+        deactivateCalls += 1;
+        if (deactivateCalls <= 2) throw new Error("deactivate lost");
+      }
+    }) as typeof invoke,
+    addPluginListener: (async () =>
+      listener(() => {
+        unlistenCalls += 1;
+      })) as typeof addPluginListener,
+  });
+
+  const subscription = await module.onTokenRefresh!(() => undefined);
+  await expect(subscription.unregister()).rejects.toThrow("deactivate lost");
+  expect(unlistenCalls).toBe(1);
+  expect(deactivateCalls).toBe(2);
+
+  // Second call must skip listener.unregister() and complete deactivate_event.
+  await subscription.unregister();
+  expect(unlistenCalls).toBe(1);
+  expect(deactivateCalls).toBe(3);
+});
+
+test("iOS native push uses public-API APNs environment and foreground presentation without SecTask", () => {
   const source = readFileSync(
     new URL(
       "../src-tauri/plugins/mobile-push/ios/Sources/MobilePushPlugin.swift",
@@ -158,17 +233,100 @@ test("iOS native push keeps APNs tokens session-local and trusts the signed enti
   expect(source).toContain(
     "Registration is session-bound and starts from getToken()",
   );
-  expect(source).toContain("SecTaskCopyValueForEntitlement");
-  expect(source).toContain('"aps-environment" as CFString');
+  expect(source).toContain('forResource: "embedded", withExtension: "mobileprovision"');
+  expect(source).toContain("PropertyListSerialization.propertyList");
+  expect(source).toContain('plist["Entitlements"]');
+  expect(source).toContain('entitlements["aps-environment"]');
+  expect(source).toContain('forInfoDictionaryKey: "TakosApnsEnvironment"');
   expect(source).toContain('case "development":');
   expect(source).toContain('return "sandbox"');
   expect(source).toContain('case "production":');
   expect(source).toContain('return "production"');
+  expect(source).not.toContain("SecTaskCreateFromSelf");
+  expect(source).not.toContain("SecTaskCopyValueForEntitlement");
+  expect(source).not.toContain("import Security");
   expect(source).not.toContain("#if DEBUG");
+  expect(source).not.toContain('?? "production"');
+  expect(source).not.toMatch(/default:\s*return\s+"production"/);
   expect(source).not.toContain("UserDefaults");
   expect(
     source.match(/invoke\.reject\("APNs device token is unavailable\."\)/g),
   ).toHaveLength(1);
+  // Foreground APNs push notifications must be presented directly instead of
+  // being forwarded to tauri-plugin-notification (which suppresses banners).
+  const willPresentMatch = source.match(
+    /func userNotificationCenter\([\s\S]*?willPresent[\s\S]*?\n    \}/,
+  );
+  expect(willPresentMatch).not.toBeNull();
+  const willPresentBody = willPresentMatch![0];
+  expect(willPresentBody).toContain("UNPushNotificationTrigger.self");
+  expect(willPresentBody.indexOf("[.banner, .list, .sound, .badge]")).toBeLessThan(
+    willPresentBody.indexOf("forwardedDelegate"),
+  );
+});
+
+test("Android mobile-push plugin declares appcompat, Firebase BoM 34.19.0, and guards uninitialized Firebase", () => {
+  const gradle = readFileSync(
+    new URL(
+      "../src-tauri/plugins/mobile-push/android/build.gradle.kts",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const plugin = readFileSync(
+    new URL(
+      "../src-tauri/plugins/mobile-push/android/src/main/java/MobilePushPlugin.kt",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const runtime = readFileSync(
+    new URL(
+      "../src-tauri/plugins/mobile-push/android/src/main/java/MobilePushRuntime.kt",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+
+  expect(gradle).toContain('implementation("androidx.appcompat:appcompat:1.7.1")');
+  expect(gradle).toContain(
+    'implementation(platform("com.google.firebase:firebase-bom:34.19.0"))',
+  );
+
+  // P2-Firebase: check FirebaseApp.getApps(activity).isNotEmpty() and catch
+  // IllegalStateException before posting timeouts in getToken() and unregister().
+  expect(plugin).toContain("FirebaseApp.getApps(activity).isNotEmpty()");
+  expect(plugin).toContain("catch (_: IllegalStateException)");
+  const getTokenBody = plugin.slice(
+    plugin.indexOf("fun getToken("),
+    plugin.indexOf("fun unregister("),
+  );
+  expect(getTokenBody.indexOf("isFirebaseInitialized()")).toBeGreaterThan(-1);
+  expect(getTokenBody.indexOf("isFirebaseInitialized()")).toBeLessThan(
+    getTokenBody.indexOf("handler.postDelayed"),
+  );
+  expect(getTokenBody.indexOf("catch (_: IllegalStateException)")).toBeLessThan(
+    getTokenBody.indexOf("handler.postDelayed"),
+  );
+  const unregisterBody = plugin.slice(
+    plugin.indexOf("fun unregister("),
+    plugin.indexOf("fun activateEvent("),
+  );
+  expect(unregisterBody.indexOf("isFirebaseInitialized()")).toBeGreaterThan(-1);
+  expect(unregisterBody.indexOf("isFirebaseInitialized()")).toBeLessThan(
+    unregisterBody.indexOf("handler.postDelayed"),
+  );
+  expect(
+    unregisterBody.indexOf("catch (_: IllegalStateException)"),
+  ).toBeLessThan(unregisterBody.indexOf("handler.postDelayed"));
+
+  // P1-08: listener activation tracked per MobilePushPlugin instance so
+  // recreated Activities queue launch notification taps while sign-out
+  // suppression stays intact.
+  expect(runtime).toContain("WeakHashMap<MobilePushPlugin, MutableSet<String>>");
+  expect(runtime).toContain("fun deactivate(event: String, current: MobilePushPlugin)");
+  expect(runtime).toContain("if (plugin !== current) return");
+  expect(plugin).toContain("MobilePushRuntime.deactivate(event, this)");
 });
 
 test("native push token requests have an explicit timeout", () => {

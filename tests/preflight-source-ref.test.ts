@@ -6,17 +6,49 @@ import {
   extractPinnedMobileKitSourceRef,
   REQUIRED_MOBILE_KIT_PATHS,
 } from "../scripts/check-mobile-preflight-source-ref.mjs";
+import { inspectManifestXmlTree } from "../scripts/inspect-android-apk.mjs";
+import {
+  compareSemverMinimum,
+  inspectIosInfoPlistObject,
+  inspectOpaqueRgbPng,
+} from "../scripts/inspect-ios-app.mjs";
 
 const pinnedRef = "1".repeat(40);
+const overrideRef = "3".repeat(40);
 
-test("mobile preflight source ref parser requires the immutable workflow default", () => {
+test("mobile preflight source ref parser accepts quoted, unquoted, and expression pins", () => {
   expect(
     extractPinnedMobileKitSourceRef(
       `MOBILE_KIT_SOURCE_REF: \${{ inputs.ref || '${pinnedRef}' }}`,
     ),
   ).toBe(pinnedRef);
   expect(
+    extractPinnedMobileKitSourceRef(
+      `  MOBILE_KIT_SOURCE_REF: "\${{ inputs.ref || '${pinnedRef}' }}"`,
+    ),
+  ).toBe(pinnedRef);
+  expect(
+    extractPinnedMobileKitSourceRef(`  MOBILE_KIT_SOURCE_REF: ${pinnedRef}`),
+  ).toBe(pinnedRef);
+  expect(
+    extractPinnedMobileKitSourceRef(`  MOBILE_KIT_SOURCE_REF: "${pinnedRef}"`),
+  ).toBe(pinnedRef);
+  expect(
+    extractPinnedMobileKitSourceRef(`  MOBILE_KIT_SOURCE_REF: '${pinnedRef}'`),
+  ).toBe(pinnedRef);
+  expect(
+    extractPinnedMobileKitSourceRef(
+      `  MOBILE_KIT_SOURCE_REF: ${pinnedRef} # pinned`,
+    ),
+  ).toBe(pinnedRef);
+  expect(
     extractPinnedMobileKitSourceRef("MOBILE_KIT_SOURCE_REF: main"),
+  ).toBeNull();
+  expect(
+    extractPinnedMobileKitSourceRef(`# MOBILE_KIT_SOURCE_REF: ${pinnedRef}`),
+  ).toBeNull();
+  expect(
+    extractPinnedMobileKitSourceRef(`MOBILE_KIT_SOURCE_REF: ${pinnedRef}a`),
   ).toBeNull();
 });
 
@@ -39,6 +71,37 @@ test("mobile preflight source status reports only local committed parity", () =>
   });
   expect(status).not.toHaveProperty("ready");
   expect(status.requiredPaths).toEqual([...REQUIRED_MOBILE_KIT_PATHS]);
+});
+
+test("mobile preflight source status handles workflow_dispatch override refs cleanly", () => {
+  const ready = buildMobilePreflightSourceRefStatus({
+    pinnedRef,
+    overrideRef,
+    mobileKitHead: overrideRef,
+  });
+  expect(ready.localParityReady).toBe(true);
+  expect(ready.overrideRef).toBe(overrideRef);
+  expect(ready.blockers).toEqual([]);
+
+  const drifted = buildMobilePreflightSourceRefStatus({
+    pinnedRef,
+    overrideRef,
+    mobileKitHead: pinnedRef,
+  });
+  expect(drifted.localParityReady).toBe(false);
+  expect(drifted.blockers[0].reasons).toEqual([
+    expect.objectContaining({ id: "pin_drift" }),
+  ]);
+
+  const invalid = buildMobilePreflightSourceRefStatus({
+    pinnedRef,
+    overrideRef: "main",
+    mobileKitHead: pinnedRef,
+  });
+  expect(invalid.localParityReady).toBe(false);
+  expect(invalid.blockers[0].reasons).toEqual([
+    expect.objectContaining({ id: "invalid_override_ref" }),
+  ]);
 });
 
 test("mobile preflight source status exposes one repo-owned pending blocker", () => {
@@ -76,12 +139,20 @@ test("mobile preflight source status exposes one repo-owned pending blocker", ()
   });
 });
 
-test("CI and native preflight workflows pin and check out the same mobile-kit commit", () => {
+test("CI and native preflight workflows pin mobile-kit, takos, and actions consistently", () => {
   type WorkflowDoc = {
+    on?: Record<string, unknown>;
     env?: Record<string, string>;
     jobs?: Record<
       string,
-      { steps?: Array<{ uses?: string; with?: Record<string, unknown> }> }
+      {
+        steps?: Array<{
+          uses?: string;
+          run?: string;
+          env?: Record<string, string>;
+          with?: Record<string, unknown>;
+        }>;
+      }
     >;
   };
   const parseYaml = (source: string) =>
@@ -96,20 +167,23 @@ test("CI and native preflight workflows pin and check out the same mobile-kit co
     return { raw, doc: parseYaml(raw) };
   };
 
-  const expectedKitRef = "5f178a47d0cf97c5e47f88fb2620dbc8b82e87f2";
+  const expectedKitRef = "310285d47cb1fe8cacb4e4be49e26281250fb9e8";
   const expectedTakosRef = "d88bf3978b1ec883aa2f72c85cc3fc479a311266";
   const ci = readWorkflow("ci.yml");
   const mobileNative = readWorkflow("mobile-native-preflight.yml");
   const nativePreflight = readWorkflow("native-preflight.yml");
 
-  expect(ci.doc.env?.MOBILE_KIT_SOURCE_REF).toBe(expectedKitRef);
-  expect(
-    extractPinnedMobileKitSourceRef(
-      `MOBILE_KIT_SOURCE_REF: ${mobileNative.doc.env?.MOBILE_KIT_SOURCE_REF ?? ""}`,
-    ),
-  ).toBe(expectedKitRef);
-  expect(nativePreflight.doc.env?.MOBILE_KIT_SOURCE_REF).toBe(expectedKitRef);
+  expect(extractPinnedMobileKitSourceRef(ci.raw)).toBe(expectedKitRef);
+  expect(extractPinnedMobileKitSourceRef(mobileNative.raw)).toBe(
+    expectedKitRef,
+  );
+  expect(extractPinnedMobileKitSourceRef(nativePreflight.raw)).toBe(
+    expectedKitRef,
+  );
   expect(nativePreflight.doc.env?.TAKOS_SOURCE_REF).toBe(expectedTakosRef);
+  expect(mobileNative.doc.env?.TAKOS_SOURCE_REF).toBe(expectedTakosRef);
+  expect(mobileNative.doc.on).toHaveProperty("pull_request");
+  expect(mobileNative.doc.on).toHaveProperty("workflow_dispatch");
 
   const findCheckout = (doc: WorkflowDoc, jobId: string, repository: string) =>
     doc.jobs?.[jobId]?.steps?.find(
@@ -118,7 +192,9 @@ test("CI and native preflight workflows pin and check out the same mobile-kit co
         step.with?.repository === repository,
     );
 
-  expect(findCheckout(ci.doc, "quality", "tako0614/mobile-kit")?.with).toMatchObject({
+  expect(
+    findCheckout(ci.doc, "quality", "tako0614/mobile-kit")?.with,
+  ).toMatchObject({
     ref: "${{ env.MOBILE_KIT_SOURCE_REF }}",
     path: "mobile-kit",
     "persist-credentials": false,
@@ -137,4 +213,129 @@ test("CI and native preflight workflows pin and check out the same mobile-kit co
     path: "takos",
     "persist-credentials": false,
   });
+  expect(
+    findCheckout(mobileNative.doc, "repository-contract", "takos-inc/takos")
+      ?.with,
+  ).toMatchObject({
+    ref: "${{ env.TAKOS_SOURCE_REF }}",
+    path: "takos",
+    "persist-credentials": false,
+  });
+
+  // Verify every GitHub Action reference across all workflows is 40-char SHA-pinned.
+  for (const workflow of [ci, nativePreflight, mobileNative]) {
+    for (const job of Object.values(workflow.doc.jobs ?? {})) {
+      for (const step of job.steps ?? []) {
+        if (step.uses) {
+          expect(step.uses).toMatch(/@[0-9a-f]{40}$/u);
+        }
+      }
+    }
+  }
+
+  // Verify rust-security ignores only the two Stronghold-locked advisories.
+  const auditStep = mobileNative.doc.jobs?.["rust-security"]?.steps?.find(
+    (step) => step.run?.includes("cargo audit"),
+  );
+  expect(auditStep?.run).toContain("--ignore RUSTSEC-2026-0387");
+  expect(auditStep?.run).toContain("--ignore RUSTSEC-2026-0620");
+});
+
+test("Android APK manifest inspector enforces backup, camera, deep-link, and FCM rules", () => {
+  const validManifest = `
+E: manifest (line=1)
+  E: uses-feature (line=2)
+    A: android:name(0x01010003)="android.hardware.camera.any" (Raw: "android.hardware.camera.any")
+    A: android:required(0x0101028e)=(type 0x12)0x0
+  E: uses-feature (line=3)
+    A: android:name(0x01010003)="android.hardware.camera" (Raw: "android.hardware.camera")
+    A: android:required(0x0101028e)=(type 0x12)0x0
+  E: uses-feature (line=4)
+    A: android:name(0x01010003)="android.hardware.camera.autofocus" (Raw: "android.hardware.camera.autofocus")
+    A: android:required(0x0101028e)=(type 0x12)0x0
+  E: application (line=5)
+    A: android:allowBackup(0x01010280)=(type 0x12)0x0
+    A: android:dataExtractionRules(0x0101063e)=@0x7f100000
+    A: android:debuggable(0x0101000f)=(type 0x12)0xffffffff
+    E: activity (line=6)
+      A: android:exported(0x01010010)=(type 0x12)0xffffffff
+      E: intent-filter (line=7)
+        E: action (line=8)
+          A: android:name(0x01010003)="android.intent.action.VIEW"
+        E: category (line=9)
+          A: android:name(0x01010003)="android.intent.category.DEFAULT"
+        E: category (line=10)
+          A: android:name(0x01010003)="android.intent.category.BROWSABLE"
+        E: data (line=11)
+          A: android:scheme(0x01010027)="takos"
+    E: service (line=12)
+      A: android:exported(0x01010010)=(type 0x12)0x0
+      E: intent-filter (line=13)
+        E: action (line=14)
+          A: android:name(0x01010003)="com.google.firebase.MESSAGING_EVENT"
+`;
+
+  expect(
+    inspectManifestXmlTree(validManifest, {
+      schemes: ["takos"],
+      allowDebuggable: true,
+    }),
+  ).toEqual([]);
+  expect(
+    inspectManifestXmlTree(validManifest, {
+      schemes: ["takos"],
+      allowDebuggable: false,
+    }),
+  ).toContain("Release APK is debuggable");
+
+  const brokenManifest = validManifest
+    .replace(
+      'A: android:allowBackup(0x01010280)=(type 0x12)0x0',
+      'A: android:allowBackup(0x01010280)=(type 0x12)0xffffffff',
+    )
+    .replace(
+      'A: android:required(0x0101028e)=(type 0x12)0x0',
+      'A: android:required(0x0101028e)=(type 0x12)0xffffffff',
+    );
+  const brokenIssues = inspectManifestXmlTree(brokenManifest, {
+    schemes: ["takos"],
+    allowDebuggable: true,
+  });
+  expect(brokenIssues).toContain('APK must set android:allowBackup="false"');
+  expect(brokenIssues).toContain(
+    'Camera feature android.hardware.camera.any must set android:required="false"',
+  );
+});
+
+test("iOS app bundle inspector validates Info.plist, MinimumOSVersion, and opaque RGB icons", () => {
+  expect(compareSemverMinimum("15.4", "15.4")).toBe(true);
+  expect(compareSemverMinimum("16.0", "15.4")).toBe(true);
+  expect(compareSemverMinimum("15.3", "15.4")).toBe(false);
+
+  expect(
+    inspectIosInfoPlistObject(
+      {
+        CFBundleIdentifier: "jp.takos.mobile",
+        CFBundleShortVersionString: "0.10.33",
+        CFBundleExecutable: "takos-mobile",
+        NSCameraUsageDescription: "Scan QR codes.",
+        NSFaceIDUsageDescription: "Unlock session.",
+        TakosApnsEnvironment: "development",
+        MinimumOSVersion: "15.4",
+        CFBundleURLTypes: [{ CFBundleURLSchemes: ["takos"] }],
+      },
+      {
+        expectedBundleId: "jp.takos.mobile",
+        expectedVersion: "0.10.33",
+        expectedSchemes: ["takos"],
+        expectedMinOs: "15.4",
+        expectedApnsEnv: "development",
+      },
+    ),
+  ).toEqual([]);
+
+  const iconBytes = readFileSync(
+    new URL("../src-tauri/icons/ios/AppIcon-512@2x.png", import.meta.url),
+  );
+  expect(inspectOpaqueRgbPng(iconBytes)).toBeNull();
 });

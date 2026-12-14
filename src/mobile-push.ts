@@ -70,14 +70,19 @@ async function addActivatedListener<
   event: PushEventName,
   handler: (payload: Payload) => void,
 ): Promise<{ readonly unregister: () => Promise<void> }> {
+  let active = true;
   const listener = await adapters.addPluginListener<Payload>(
     PLUGIN_NAME,
     event,
-    handler,
+    (payload) => {
+      if (!active) return;
+      handler(payload);
+    },
   );
   try {
     await setEventActive(adapters, event, true);
   } catch (error) {
+    active = false;
     try {
       await unregisterListenerWithRetry(listener);
     } catch {
@@ -87,13 +92,31 @@ async function addActivatedListener<
     throw error;
   }
 
-  let registered = true;
+  let listenerUnregistered = false;
+  let eventDeactivated = false;
   return {
     async unregister() {
-      if (!registered) return;
-      await unregisterListenerWithRetry(listener);
-      registered = false;
-      await deactivateEventWithRetry(adapters, event);
+      active = false;
+      let firstError: unknown;
+      if (!listenerUnregistered) {
+        try {
+          await unregisterListenerWithRetry(listener);
+          listenerUnregistered = true;
+        } catch (error) {
+          firstError = error;
+        }
+      }
+      if (!eventDeactivated) {
+        try {
+          await deactivateEventWithRetry(adapters, event);
+          eventDeactivated = true;
+        } catch (error) {
+          if (firstError === undefined) firstError = error;
+        }
+      }
+      if (firstError !== undefined) {
+        throw firstError;
+      }
     },
   };
 }

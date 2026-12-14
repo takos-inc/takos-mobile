@@ -1,8 +1,11 @@
 import {
   createMobileApiClient,
+  MobileApiError,
+  mobileErrorMessage,
   mobileNumber,
-  mobileRecord,
   mobileOptionalText,
+  mobileRecord,
+  type FetchLike,
   type MobileSession,
 } from "@takosjp/mobile-kit";
 import {
@@ -14,13 +17,26 @@ import {
   type TakosMobileThreadMessagePreview,
 } from "./chat.ts";
 import {
+  resolveRawNotificationPageCursor,
   summarizeTakosMobileNotification,
   type TakosMobileNotificationPreview,
+  type TakosMobileNotificationsCursor,
 } from "./notifications.ts";
 
 export type { TakosMobileThreadMessagePreview } from "./chat.ts";
 export type { TakosMobileCapsulePreview } from "./apps.ts";
 export type { TakosMobileNotificationPreview } from "./notifications.ts";
+
+export type TakosMobileHomeSectionKey =
+  | "chats"
+  | "agentTasks"
+  | "memories"
+  | "capsules"
+  | "apps";
+
+export type TakosMobileHomeSectionErrors = Partial<
+  Record<TakosMobileHomeSectionKey, string>
+>;
 
 export interface TakosMobileHome {
   readonly userName?: string;
@@ -29,12 +45,15 @@ export interface TakosMobileHome {
   readonly unreadNotifications?: number;
   readonly chatTarget?: TakosMobileChatTarget;
   readonly threadList?: readonly TakosMobileThreadPreview[];
+  readonly activeThreadCount?: number;
   readonly recentThreads?: readonly TakosMobileThreadPreview[];
   readonly agentTasks?: readonly TakosMobileAgentTaskPreview[];
   readonly memories?: readonly TakosMobileMemoryPreview[];
   readonly apps?: readonly TakosMobileAppPreview[];
   readonly capsules?: readonly TakosMobileCapsulePreview[];
   readonly recentNotifications?: readonly TakosMobileNotificationPreview[];
+  readonly recentNotificationsNextCursor?: TakosMobileNotificationsCursor;
+  readonly sectionErrors?: TakosMobileHomeSectionErrors;
 }
 
 export interface TakosMobileChatTarget {
@@ -49,6 +68,7 @@ export interface TakosMobileThreadPreview {
   readonly routePath: string;
   readonly recentMessages?: readonly TakosMobileThreadMessagePreview[];
   readonly lastMessage?: TakosMobileThreadMessagePreview;
+  readonly previewError?: string;
 }
 
 export interface TakosMobileAppPreview {
@@ -93,8 +113,9 @@ export interface TakosMobileMemoryPreview {
 
 export async function loadTakosMobileHome(
   session: MobileSession,
+  options: { readonly fetch?: FetchLike } = {},
 ): Promise<TakosMobileHome> {
-  const client = createMobileApiClient({ session });
+  const client = createMobileApiClient({ session, fetch: options.fetch });
   const [me, spaces, unread, notifications] = await Promise.all([
     client.json<TakosMe>("/api/auth/me"),
     client.json<TakosSpaces>("/api/spaces"),
@@ -107,27 +128,92 @@ export async function loadTakosMobileHome(
   let memories: TakosMemories | undefined;
   let capsules: readonly TakosMobileCapsulePreview[] | undefined;
   let launcherSurfaces: TakosApps | undefined;
+  const sectionErrors: Record<TakosMobileHomeSectionKey, string> = {} as Record<
+    TakosMobileHomeSectionKey,
+    string
+  >;
+
   if (chatTarget) {
-    [threads, agentTasks, memories, capsules, launcherSurfaces] =
-      await Promise.all([
-        client.json<TakosThreads>(
-          `/api/spaces/${encodePathSegment(chatTarget.spaceId)}/threads?status=active`,
-        ),
-        client.json<TakosAgentTasks>(
-          `/api/spaces/${encodePathSegment(chatTarget.spaceId)}/agent-tasks?limit=4`,
-        ),
-        client.json<TakosMemories>(
-          `/api/spaces/${encodePathSegment(chatTarget.spaceId)}/memories?limit=4`,
-        ),
-        loadTakosMobileCapsules({
-          session,
-          spaceId: chatTarget.spaceId,
-        }),
-        client.json<TakosApps>("/api/apps", {
-          headers: { "x-takos-space-id": chatTarget.spaceId },
-        }),
-      ]);
+    const [
+      threadsResult,
+      agentTasksResult,
+      memoriesResult,
+      capsulesResult,
+      launcherSurfacesResult,
+    ] = await Promise.allSettled([
+      client.json<TakosThreads>(
+        `/api/spaces/${encodePathSegment(chatTarget.spaceId)}/threads?status=active`,
+      ),
+      client.json<TakosAgentTasks>(
+        `/api/spaces/${encodePathSegment(chatTarget.spaceId)}/agent-tasks?limit=4`,
+      ),
+      client.json<TakosMemories>(
+        `/api/spaces/${encodePathSegment(chatTarget.spaceId)}/memories?limit=4`,
+      ),
+      loadTakosMobileCapsules({
+        session,
+        spaceId: chatTarget.spaceId,
+        fetch: options.fetch,
+      }),
+      client.json<TakosApps>("/api/apps", {
+        headers: { "x-takos-space-id": chatTarget.spaceId },
+      }),
+    ]);
+
+    for (const settled of [
+      threadsResult,
+      agentTasksResult,
+      memoriesResult,
+      capsulesResult,
+      launcherSurfacesResult,
+    ]) {
+      if (settled.status === "rejected" && isAuthorizationError(settled.reason)) {
+        throw settled.reason;
+      }
+    }
+
+    if (threadsResult.status === "fulfilled") {
+      threads = threadsResult.value;
+    } else {
+      sectionErrors.chats = mobileErrorMessage(
+        threadsResult.reason,
+        "Failed to load chats.",
+      );
+    }
+    if (agentTasksResult.status === "fulfilled") {
+      agentTasks = agentTasksResult.value;
+    } else {
+      sectionErrors.agentTasks = mobileErrorMessage(
+        agentTasksResult.reason,
+        "Failed to load agent tasks.",
+      );
+    }
+    if (memoriesResult.status === "fulfilled") {
+      memories = memoriesResult.value;
+    } else {
+      sectionErrors.memories = mobileErrorMessage(
+        memoriesResult.reason,
+        "Failed to load memories.",
+      );
+    }
+    if (capsulesResult.status === "fulfilled") {
+      capsules = capsulesResult.value;
+    } else {
+      sectionErrors.capsules = mobileErrorMessage(
+        capsulesResult.reason,
+        "Failed to load Capsules.",
+      );
+    }
+    if (launcherSurfacesResult.status === "fulfilled") {
+      launcherSurfaces = launcherSurfacesResult.value;
+    } else {
+      sectionErrors.apps = mobileErrorMessage(
+        launcherSurfacesResult.reason,
+        "Failed to load installed apps.",
+      );
+    }
   }
+
   const threadList =
     chatTarget && Array.isArray(threads?.threads)
       ? threads.threads
@@ -135,12 +221,40 @@ export async function loadTakosMobileHome(
           .filter((thread): thread is TakosMobileThreadPreview =>
             Boolean(thread),
           )
-          .slice(0, 12)
+      : undefined;
+  const activeThreadCount =
+    typeof threads?.total === "number" && Number.isFinite(threads.total)
+      ? Math.max(threadList?.length ?? 0, Math.trunc(threads.total))
       : undefined;
   const recentThreads = threadList
-    ? await hydrateThreadPreviews(session, threadList.slice(0, 3))
+    ? await hydrateThreadPreviews(session, threadList.slice(0, 3), options.fetch)
     : undefined;
   const routeSpaceId = chatTarget?.spaceId ?? "me";
+
+  const rawNotifications = Array.isArray(notifications?.notifications)
+    ? notifications.notifications
+    : undefined;
+  const recentNotifications = rawNotifications
+    ? rawNotifications
+        .map((notification) => summarizeTakosMobileNotification(notification))
+        .filter(
+          (notification): notification is TakosMobileNotificationPreview =>
+            Boolean(notification),
+        )
+    : undefined;
+  const recentNotificationsNextCursor =
+    rawNotifications &&
+    recentNotifications &&
+    rawNotifications.length >= 3 &&
+    recentNotifications.length < 3
+      ? resolveRawNotificationPageCursor(
+          rawNotifications,
+          recentNotifications,
+          3,
+        )
+      : undefined;
+
+  const hasSectionErrors = Object.keys(sectionErrors).length > 0;
 
   return {
     userName:
@@ -158,6 +272,7 @@ export async function loadTakosMobileHome(
         : undefined,
     chatTarget,
     threadList,
+    ...(activeThreadCount !== undefined ? { activeThreadCount } : {}),
     recentThreads,
     agentTasks: Array.isArray(agentTasks?.tasks)
       ? agentTasks.tasks
@@ -171,23 +286,129 @@ export async function loadTakosMobileHome(
             Boolean(memory),
           )
       : undefined,
-    apps: capsules
-      ? summarizeInstalledApps(
-          capsules,
-          launcherSurfaces?.apps,
-          session.hostUrl,
-          chatTarget,
-        )
-      : undefined,
-    capsules,
-    recentNotifications: Array.isArray(notifications?.notifications)
-      ? notifications.notifications
-          .map((notification) => summarizeTakosMobileNotification(notification))
-          .filter(
-            (notification): notification is TakosMobileNotificationPreview =>
-              Boolean(notification),
+    apps:
+      capsules && !sectionErrors.apps
+        ? summarizeInstalledApps(
+            capsules,
+            launcherSurfaces?.apps,
+            session.hostUrl,
+            chatTarget,
           )
-      : undefined,
+        : undefined,
+    capsules,
+    recentNotifications,
+    ...(recentNotificationsNextCursor
+      ? { recentNotificationsNextCursor }
+      : {}),
+    ...(hasSectionErrors ? { sectionErrors } : {}),
+  };
+}
+
+export async function loadTakosMobileChatsSection(input: {
+  readonly session: MobileSession;
+  readonly chatTarget: TakosMobileChatTarget;
+  readonly fetch?: FetchLike;
+}): Promise<{
+  readonly threadList: readonly TakosMobileThreadPreview[];
+  readonly activeThreadCount?: number;
+  readonly recentThreads: readonly TakosMobileThreadPreview[];
+}> {
+  const client = createMobileApiClient({
+    session: input.session,
+    fetch: input.fetch,
+  });
+  const threads = await client.json<TakosThreads>(
+    `/api/spaces/${encodePathSegment(input.chatTarget.spaceId)}/threads?status=active`,
+  );
+  const threadList = Array.isArray(threads?.threads)
+    ? threads.threads
+        .map((thread) => summarizeThread(thread, input.chatTarget.spaceId))
+        .filter((thread): thread is TakosMobileThreadPreview => Boolean(thread))
+    : [];
+  const activeThreadCount =
+    typeof threads?.total === "number" && Number.isFinite(threads.total)
+      ? Math.max(threadList.length, Math.trunc(threads.total))
+      : undefined;
+  const recentThreads = await hydrateThreadPreviews(
+    input.session,
+    threadList.slice(0, 3),
+    input.fetch,
+  );
+  return {
+    threadList,
+    ...(activeThreadCount !== undefined ? { activeThreadCount } : {}),
+    recentThreads,
+  };
+}
+
+export async function loadTakosMobileAgentTasksSection(input: {
+  readonly session: MobileSession;
+  readonly spaceId: string;
+  readonly fetch?: FetchLike;
+}): Promise<readonly TakosMobileAgentTaskPreview[]> {
+  const client = createMobileApiClient({
+    session: input.session,
+    fetch: input.fetch,
+  });
+  const response = await client.json<TakosAgentTasks>(
+    `/api/spaces/${encodePathSegment(input.spaceId)}/agent-tasks?limit=4`,
+  );
+  return Array.isArray(response?.tasks)
+    ? response.tasks
+        .map((task) => summarizeAgentTask(task, input.spaceId))
+        .filter((task): task is TakosMobileAgentTaskPreview => Boolean(task))
+    : [];
+}
+
+export async function loadTakosMobileMemoriesSection(input: {
+  readonly session: MobileSession;
+  readonly spaceId: string;
+  readonly fetch?: FetchLike;
+}): Promise<readonly TakosMobileMemoryPreview[]> {
+  const client = createMobileApiClient({
+    session: input.session,
+    fetch: input.fetch,
+  });
+  const response = await client.json<TakosMemories>(
+    `/api/spaces/${encodePathSegment(input.spaceId)}/memories?limit=4`,
+  );
+  return Array.isArray(response?.memories)
+    ? response.memories
+        .map((memory) => summarizeMemory(memory))
+        .filter((memory): memory is TakosMobileMemoryPreview => Boolean(memory))
+    : [];
+}
+
+export async function loadTakosMobileCapsulesAndAppsSection(input: {
+  readonly session: MobileSession;
+  readonly chatTarget: TakosMobileChatTarget;
+  readonly fetch?: FetchLike;
+}): Promise<{
+  readonly capsules: readonly TakosMobileCapsulePreview[];
+  readonly apps: readonly TakosMobileAppPreview[];
+}> {
+  const client = createMobileApiClient({
+    session: input.session,
+    fetch: input.fetch,
+  });
+  const [capsules, launcherSurfaces] = await Promise.all([
+    loadTakosMobileCapsules({
+      session: input.session,
+      spaceId: input.chatTarget.spaceId,
+      fetch: input.fetch,
+    }),
+    client.json<TakosApps>("/api/apps", {
+      headers: { "x-takos-space-id": input.chatTarget.spaceId },
+    }),
+  ]);
+  return {
+    capsules,
+    apps: summarizeInstalledApps(
+      capsules,
+      launcherSurfaces?.apps,
+      input.session.hostUrl,
+      input.chatTarget,
+    ),
   };
 }
 
@@ -205,6 +426,7 @@ interface TakosSpaces {
 
 interface TakosThreads {
   readonly threads?: readonly unknown[];
+  readonly total?: number;
 }
 
 interface TakosApps {
@@ -225,6 +447,13 @@ interface TakosUnread {
 
 interface TakosNotifications {
   readonly notifications?: readonly unknown[];
+}
+
+function isAuthorizationError(error: unknown): boolean {
+  return (
+    error instanceof MobileApiError &&
+    (error.status === 401 || error.status === 403)
+  );
 }
 
 function summarizeAgentTask(
@@ -411,14 +640,16 @@ function summarizeThread(
 async function hydrateThreadPreviews(
   session: MobileSession,
   threads: readonly TakosMobileThreadPreview[],
+  fetch?: FetchLike,
 ): Promise<readonly TakosMobileThreadPreview[]> {
-  return await Promise.all(
+  const settled = await Promise.allSettled(
     threads.map(async (thread) => {
       const page = await loadTakosMobileThreadMessages({
         session,
         threadId: thread.id,
         limit: 5,
         latest: true,
+        fetch,
       });
       const recentMessages = page.messages;
       const lastMessage = recentMessages[recentMessages.length - 1];
@@ -427,6 +658,27 @@ async function hydrateThreadPreviews(
         : thread;
     }),
   );
+
+  const hydrated: TakosMobileThreadPreview[] = [];
+  for (let index = 0; index < settled.length; index += 1) {
+    const result = settled[index];
+    const thread = threads[index];
+    if (result.status === "fulfilled") {
+      hydrated.push(result.value);
+      continue;
+    }
+    if (isAuthorizationError(result.reason)) {
+      throw result.reason;
+    }
+    hydrated.push({
+      ...thread,
+      previewError: mobileErrorMessage(
+        result.reason,
+        "Failed to load chat preview.",
+      ),
+    });
+  }
+  return hydrated;
 }
 
 function readAppLaunchTarget(

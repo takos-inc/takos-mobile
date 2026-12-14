@@ -1,6 +1,7 @@
 name: Mobile Native Preflight
 
 on:
+  pull_request:
   schedule:
     - cron: "17 3 * * 1"
   workflow_dispatch:
@@ -21,7 +22,8 @@ env:
   BUN_INSTALL_CACHE_DIR: ${{ github.workspace }}/.bun-cache/takos-mobile
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   RUST_TOOLCHAIN: 1.93.1
-  MOBILE_KIT_SOURCE_REF: ${{ inputs.mobile_kit_source_ref || '5f178a47d0cf97c5e47f88fb2620dbc8b82e87f2' }}
+  MOBILE_KIT_SOURCE_REF: ${{ inputs.mobile_kit_source_ref || '310285d47cb1fe8cacb4e4be49e26281250fb9e8' }}
+  TAKOS_SOURCE_REF: d88bf3978b1ec883aa2f72c85cc3fc479a311266
 
 jobs:
   repository-contract:
@@ -42,14 +44,15 @@ jobs:
           path: mobile-kit
           persist-credentials: false
 
-      - name: Check out Takos product source (remote push backend reference)
+      - name: Check out pinned Takos product source (remote push backend reference)
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # pinned: v6.0.2 (2026)
         with:
           repository: takos-inc/takos
+          ref: ${{ env.TAKOS_SOURCE_REF }}
           path: takos
           persist-credentials: false
 
-      - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # pinned: v2.0.2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # pinned: v2.2.0
         with:
           bun-version: 1.3.14
 
@@ -62,6 +65,8 @@ jobs:
         working-directory: takos-mobile
 
       - name: Fail repository-actionable release blockers only
+        env:
+          MOBILE_KIT_SOURCE_REF_OVERRIDE: ${{ github.event_name == 'workflow_dispatch' && inputs.mobile_kit_source_ref || '' }}
         run: bun run mobile:repo-release-check
         working-directory: takos-mobile
 
@@ -86,7 +91,16 @@ jobs:
         run: cargo install cargo-audit --version 0.22.2 --locked
 
       - name: Audit the mobile Cargo lockfile
-        run: cargo audit --file takos-mobile/src-tauri/Cargo.lock
+        # Ignore the two Stronghold-locked transitive advisories that cannot be
+        # upgraded until upstream tauri-plugin-stronghold/iota_stronghold cuts
+        # a new major line:
+        # - RUSTSEC-2026-0387 (crypto-bigint 0.5.5 timing variability)
+        # - RUSTSEC-2026-0620 (curve25519-dalek 4.1.3 AVX-512 x86_64 backend;
+        #   non-applicable on ARM64 iOS/Android mobile targets)
+        run: >-
+          cargo audit --file takos-mobile/src-tauri/Cargo.lock
+          --ignore RUSTSEC-2026-0387
+          --ignore RUSTSEC-2026-0620
 
   android:
     name: Android project and debug APK
@@ -106,7 +120,7 @@ jobs:
           path: mobile-kit
           persist-credentials: false
 
-      - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # pinned: v2.0.2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # pinned: v2.2.0
         with:
           bun-version: 1.3.14
 
@@ -174,15 +188,29 @@ jobs:
             );
           '
 
-      - name: Verify generated Android push integration
-        run: >-
-          bun ../mobile-kit/scripts/apply-tauri-mobile-push-native.mjs
-          --platform android --dry-run --strict
+      - name: Verify generated Android manifest hardening and push integration
+        shell: bash
         working-directory: takos-mobile
+        run: |
+          set -euo pipefail
+          bun run tauri:android-manifest:verify
+          bun ../mobile-kit/scripts/apply-tauri-mobile-push-native.mjs \
+            --platform android --dry-run --strict
 
       - name: Build unsigned Android debug APK
         run: bun run tauri:android:build -- --debug --target aarch64 --apk --ci
         working-directory: takos-mobile
+
+      - name: Inspect built Android debug APK
+        shell: bash
+        working-directory: takos-mobile
+        run: |
+          set -euo pipefail
+          apk="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | sort | head -n 1)"
+          test -n "${apk}"
+          build_tools="$(find "${ANDROID_HOME}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          test -n "${build_tools}"
+          bun scripts/inspect-android-apk.mjs "${apk}" --build-tools "${build_tools}" --allow-debuggable
 
   ios:
     name: iOS project and no-sign simulator build
@@ -202,7 +230,7 @@ jobs:
           path: mobile-kit
           persist-credentials: false
 
-      - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # pinned: v2.0.2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # pinned: v2.2.0
         with:
           bun-version: 1.3.14
 
@@ -241,3 +269,12 @@ jobs:
       - name: Build iOS simulator without signing
         run: bun run tauri:ios:build -- --debug --target aarch64-sim --no-sign --ci
         working-directory: takos-mobile
+
+      - name: Inspect built iOS simulator .app bundle
+        shell: bash
+        working-directory: takos-mobile
+        run: |
+          set -euo pipefail
+          app_bundle="$(find src-tauri/gen/apple/build -type d -name '*.app' | sort | head -n 1)"
+          test -n "${app_bundle}"
+          bun scripts/inspect-ios-app.mjs --app "${app_bundle}" --expected-apns-env development

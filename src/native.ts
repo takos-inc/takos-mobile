@@ -7,7 +7,7 @@ import {
   requestPermissions,
   scan,
 } from "@tauri-apps/plugin-barcode-scanner";
-import { authenticate } from "@tauri-apps/plugin-biometric";
+import { authenticate, checkStatus } from "@tauri-apps/plugin-biometric";
 import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { fetch as tauriFetch } from "@tauri-apps/plugin-http";
 import {
@@ -21,6 +21,7 @@ import { load } from "@tauri-apps/plugin-store";
 import { Stronghold } from "@tauri-apps/plugin-stronghold";
 import {
   createTauriMobileDefaultProductBridge,
+  createTauriSafeFetch,
   detectTauriRuntime,
   type NativeBridge,
   type TauriPushNotificationsAdapter,
@@ -38,7 +39,9 @@ export function createProductNativeBridge(
   // Host traffic must leave the native side, not the WebView: the WebView
   // origin is `tauri://` / `http://tauri.localhost`, which no Takos host
   // allows through CORS.
-  if (detectTauriRuntime()) globalThis.fetch = tauriFetch as typeof fetch;
+  if (detectTauriRuntime()) {
+    globalThis.fetch = createTauriSafeFetch(tauriFetch) as typeof fetch;
+  }
   const opener = { openUrl };
   const store = { load };
   return createTauriMobileDefaultProductBridge({
@@ -74,6 +77,7 @@ export function createProductNativeBridge(
     mobilePush: takosMobilePushPlugin,
     biometric: {
       authenticate,
+      checkStatus,
     },
     clipboard: {
       writeText,

@@ -1,6 +1,7 @@
 @import "@takosjp/mobile-kit/mobile-shell.css";
 
 :root {
+  --accent: #C62828;
   --shell-text: #172017;
   --shell-bg: #f7f8f4;
   --shell-card: #ffffff;
@@ -465,6 +466,10 @@
   margin: 0;
   overflow-wrap: anywhere;
   line-height: 1.35;
+}
+
+.thread-browser-message-list .thread-message p {
+  white-space: pre-wrap;
 }
 
 .thread-message small {

@@ -1,15 +1,18 @@
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import {
   createFirstRunActions,
   createHostCenterHref,
+  createMobileClientController,
   createTakosumiAppConnectHref,
   parseMobileConnectInput,
   parseTakosumiConnectCallback,
   takosumiAppHandoffFromSearch,
 } from "@takosjp/mobile-kit";
 
+import { takosMobileClientCopy, takosMobileShellCopy } from "../src/copy.ts";
 import { productAdapter } from "../src/product.ts";
+import { inspectOpaqueRgbPng } from "../scripts/inspect-ios-app.mjs";
 
 test("Takos mobile exposes Takosumi Host Center install roundtrip", () => {
   expect(createFirstRunActions(productAdapter).map((action) => action.id)).toEqual(
@@ -139,4 +142,113 @@ test("Takos desktop stores the Stronghold seed in an OS credential store", () =>
   expect(pluginCargo).toContain('keyring = { version = "3.6.3"');
   expect(rustEntry).toContain(".plugin(tauri_plugin_keystore::init())");
   expect(plugin).not.toContain("#![cfg(mobile)]");
+});
+
+test("Takos mobile hardens redirect guard, biometric status, CSP, viewport safe-area, and iOS minimum version", () => {
+  const nativeSource = readFileSync(
+    new URL("../src/native.ts", import.meta.url),
+    "utf8",
+  );
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  const mainSource = readFileSync(
+    new URL("../src/main.tsx", import.meta.url),
+    "utf8",
+  );
+  const tauriConf = JSON.parse(
+    readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"),
+  ) as {
+    readonly bundle?: {
+      readonly iOS?: { readonly minimumSystemVersion?: string };
+    };
+  };
+
+  expect(nativeSource).toContain("createTauriSafeFetch(tauriFetch)");
+  expect(nativeSource).toContain("checkStatus");
+  expect(html).toContain("viewport-fit=cover");
+  // No inline <script> blocks (all script tags must have an external src).
+  const scripts = [...html.matchAll(/<script\b([^>]*)>/giu)];
+  expect(scripts.length).toBeGreaterThan(0);
+  for (const script of scripts) {
+    expect(script[1]).toMatch(/\bsrc=/iu);
+  }
+  expect(mainSource).toContain("document.documentElement.lang");
+  expect(mainSource).toContain("reactiveHomeExtra: true");
+  expect(mainSource).not.toMatch(/renderHomeExtra:\s*\(\s*\{/u);
+  expect(tauriConf.bundle?.iOS?.minimumSystemVersion).toBe("15.4");
+});
+
+test("Takos mobile provides complete English copy overrides with no Japanese controller fallbacks", () => {
+  const japaneseRe = /[\u3040-\u30ff\u3400-\u9fff]/u;
+  const clientEntries = Object.entries(takosMobileClientCopy);
+  expect(clientEntries.length).toBe(46);
+  for (const [key, value] of clientEntries) {
+    expect(typeof value, key).toBe("string");
+    expect(value.trim().length, key).toBeGreaterThan(0);
+    expect(japaneseRe.test(value), `Japanese text in clientCopy.${key}`).toBe(
+      false,
+    );
+  }
+  for (const [key, value] of Object.entries(takosMobileShellCopy)) {
+    if (typeof value === "string") {
+      expect(japaneseRe.test(value), `Japanese text in shellCopy.${key}`).toBe(
+        false,
+      );
+    }
+  }
+  expect(takosMobileShellCopy.clientCopy).toBe(takosMobileClientCopy);
+
+  const controller = createMobileClientController({
+    adapter: productAdapter,
+    nativeBridge: {
+      capabilities: {
+        deepLinks: false,
+        externalBrowser: false,
+        qrScanner: false,
+        persistentStorage: false,
+        secureStorage: false,
+        biometricAuth: false,
+        localNotifications: false,
+        pushNotifications: false,
+        nativeCall: false,
+      },
+      getLaunchPayload: async () => undefined,
+      openExternalUrl: async () => undefined,
+    },
+    copy: takosMobileClientCopy,
+    homeLabel: "workspace",
+  });
+  expect(japaneseRe.test(controller.getState().status)).toBe(false);
+  expect(controller.getState().status).toBe(takosMobileClientCopy.initialStatus);
+});
+
+test("Takos mobile accent color satisfies WCAG AA normal-text contrast (>= 4.5:1)", () => {
+  function relativeLuminance(hex: string): number {
+    const clean = hex.replace(/^#/, "");
+    const channels = [0, 2, 4].map((offset) => {
+      const value = Number.parseInt(clean.slice(offset, offset + 2), 16) / 255;
+      return value <= 0.04045
+        ? value / 12.92
+        : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  }
+  function contrastRatio(left: string, right: string): number {
+    const l1 = relativeLuminance(left);
+    const l2 = relativeLuminance(right);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  }
+
+  expect(productAdapter.accentColor).toBe("#C62828");
+  expect(contrastRatio(productAdapter.accentColor, "#ffffff")).toBeGreaterThanOrEqual(4.5);
+  expect(contrastRatio(productAdapter.accentColor, "#f7f8f4")).toBeGreaterThanOrEqual(4.5);
+});
+
+test("All checked-in iOS AppIcons are opaque RGB PNGs (colorType=2, no alpha/tRNS)", () => {
+  const iosIconsDir = new URL("../src-tauri/icons/ios/", import.meta.url);
+  const files = readdirSync(iosIconsDir).filter((name) => name.endsWith(".png"));
+  expect(files.length).toBeGreaterThan(0);
+  for (const name of files) {
+    const bytes = readFileSync(new URL(name, iosIconsDir));
+    expect(inspectOpaqueRgbPng(bytes), name).toBeNull();
+  }
 });

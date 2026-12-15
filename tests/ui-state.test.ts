@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
-import type { MobileSession } from "@takosjp/mobile-kit";
+import { MobileApiError, type MobileSession } from "@takosjp/mobile-kit";
 
 import {
   createTakosMobileChatMessage,
@@ -11,8 +11,10 @@ import {
 } from "../src/chat.ts";
 import {
   loadTakosMobileAgentTasksSection,
+  loadTakosMobileAppsSection,
   loadTakosMobileCapsulesSection,
   loadTakosMobileHome,
+  TakosMobileWorkspaceUnavailableError,
 } from "../src/home.ts";
 import {
   loadTakosMobileNotificationsPage,
@@ -26,24 +28,39 @@ import {
   applyThreadDetailLoadError,
   applyThreadDetailPageResult,
   canStartThreadDetailLoad,
+  chatRetryTargetKey,
   computeSyncedUnreadMetric,
   createLocalUserMessage,
   createNotificationSettingsCoordinator,
+  extractRunAssistantMessagesAfterSubmission,
   formatActiveThreadsSummary,
   hasWorkspaceScopeChanged,
+  isDefinitiveHomeLoadFailure,
+  isNotificationHeadDisjoint,
+  isThreadDetailStaleForPreview,
+  loadCapsulesWithAppsRecovery,
+  loadRunAssistantMessagesAfterSubmission,
   mergeThreadMessages,
   NEW_CHAT_THREAD_VALUE,
+  nextWorkspaceScopeIdentity,
   pruneConfirmedLocalMessages,
+  pruneEmptyThreadPlaceholders,
+  prunePendingRetriesAfterSuccess,
   pruneResolvedNotificationReadStates,
   reconcileInitialNotifications,
+  reconcileNotificationInboxRefresh,
+  reconcileThreadDetailsForRecentThreads,
   resolveChatRetryProgress,
+  resolveChatRetryProgressForTarget,
   resolveQuickChatSelectedThreadId,
+  resolveRetainedHomeSnapshot,
   sessionAccountKey,
   shouldClearDraftAfterSend,
   updateChatRetryOnDraftEdit,
   workspaceScopeFromContext,
   type NotificationSettingsState,
   type PendingChatRetry,
+  type RetainedHomeSnapshot,
 } from "../src/ui-state.ts";
 
 const session: MobileSession = {
@@ -204,14 +221,46 @@ test("P1-T2 createTakosMobileChatMessage persists stage progress so 503 run retr
   expect(requests.filter((entry) => entry === "POST /api/threads/thread-new/messages")).toHaveLength(1);
   expect(requests.filter((entry) => entry === "POST /api/threads/thread-new/runs")).toHaveLength(2);
 
-  // Editing the draft after a sent message clears messageSent/messageId while
-  // preserving the newly created threadId so edited text posts once to it.
-  const edited = updateChatRetryOnDraftEdit(savedRetry, "Deploy release v2");
-  expect(edited?.progress).toEqual({
-    spaceId: "me",
-    threadId: "thread-new",
-    locale: "en",
-    model: "gpt-5.5",
+  // After a message was ALREADY sent (messageSent: true), editing the draft to
+  // unrelated text must NEVER hijack the populated threadId onto the new draft:
+  // the original entry stays pinned to the original content so edited text
+  // starts fresh, while an empty newly created thread (messageSent: false)
+  // preserves its threadId across edits so it is not orphaned.
+  const editedAfterSent = updateChatRetryOnDraftEdit(
+    savedRetry,
+    "Deploy release v2",
+  );
+  expect(editedAfterSent).toBe(savedRetry);
+  expect(
+    resolveChatRetryProgress(editedAfterSent, undefined, "Deploy release v2"),
+  ).toBeUndefined();
+  expect(
+    resolveChatRetryProgress(editedAfterSent, undefined, "Deploy release"),
+  ).toEqual(savedRetry.progress);
+
+  const unsentEmptyThreadRetry: PendingChatRetry = {
+    targetThreadId: undefined,
+    content: "Deploy release",
+    progress: {
+      spaceId: "me",
+      threadId: "thread-empty",
+      locale: "en",
+      model: "gpt-5.5",
+    },
+  };
+  const editedBeforeSend = updateChatRetryOnDraftEdit(
+    unsentEmptyThreadRetry,
+    "Deploy release v2",
+  );
+  expect(editedBeforeSend).toEqual({
+    targetThreadId: undefined,
+    content: "Deploy release v2",
+    progress: {
+      spaceId: "me",
+      threadId: "thread-empty",
+      locale: "en",
+      model: "gpt-5.5",
+    },
   });
 });
 
@@ -834,4 +883,799 @@ test("full transcript preserves leading indentation and trailing newlines and re
   });
   expect(capsules).toHaveLength(1);
   expect(capsules[0].name).toBe("Notes");
+});
+
+test("R4 #2 [P1]: transient refreshHome() errors preserve same-account homeSnapshot, isolate definitive failures and distinct default workspaces, keep QuickChat selection, and retain per-target A->B->A retries", async () => {
+  const accountA = sessionAccountKey(session);
+  const accountB = sessionAccountKey({ ...session, accountId: "user-2" });
+  const homeA = {
+    userName: "Alice",
+    chatTarget: {
+      spaceId: "me",
+      spaceIdentity: "space-1",
+      spaceName: "Personal",
+    },
+    threadList: [
+      { id: "thread-a", title: "Thread A", routePath: "/chat/me/thread-a" },
+      { id: "thread-b", title: "Thread B", routePath: "/chat/me/thread-b" },
+    ],
+  };
+  const retainedA: RetainedHomeSnapshot = {
+    accountKey: accountA,
+    spaceId: "space-1",
+    home: homeA,
+  };
+
+  // Recoverable transient refreshHome() error (currentHome = undefined) preserves same-account home.
+  expect(resolveRetainedHomeSnapshot(undefined, retainedA, accountA)).toBe(homeA);
+  // Definitive failures (401/403 or workspace unavailable) invalidate retention immediately.
+  expect(
+    isDefinitiveHomeLoadFailure(
+      new MobileApiError(403, "/api/auth/me", "Forbidden"),
+    ),
+  ).toBe(true);
+  expect(
+    isDefinitiveHomeLoadFailure(
+      new MobileApiError(401, "/api/auth/me", "Unauthorized"),
+    ),
+  ).toBe(true);
+  expect(
+    isDefinitiveHomeLoadFailure(new TakosMobileWorkspaceUnavailableError()),
+  ).toBe(true);
+  expect(
+    isDefinitiveHomeLoadFailure(
+      new MobileApiError(503, "/api/spaces", "Temporary outage"),
+    ),
+  ).toBe(false);
+  expect(
+    resolveRetainedHomeSnapshot(undefined, retainedA, accountA, {
+      allowRetention: false,
+    }),
+  ).toBeUndefined();
+  // Switching accounts immediately drops the previous account's retained home.
+  expect(
+    resolveRetainedHomeSnapshot(undefined, retainedA, accountB),
+  ).toBeUndefined();
+  // Distinct default workspaces that both alias to "me" have distinct spaceIdentity
+  // and therefore trigger workspace scope isolation.
+  const scopeSpace1 = workspaceScopeFromContext(session, homeA);
+  const scopeSpace2 = workspaceScopeFromContext(session, {
+    chatTarget: {
+      spaceId: "me",
+      spaceIdentity: "space-2",
+      spaceName: "Work",
+    },
+  });
+  expect(hasWorkspaceScopeChanged(scopeSpace1, scopeSpace2)).toBe(true);
+  // Workspace scope tracking preserves spaceId on same-account transient undefined
+  // but never bleeds old spaceId into a different account.
+  expect(
+    nextWorkspaceScopeIdentity(scopeSpace1, {
+      accountKey: accountA,
+      spaceId: undefined,
+    }),
+  ).toEqual({ accountKey: accountA, spaceId: "space-1" });
+  expect(
+    nextWorkspaceScopeIdentity(scopeSpace1, {
+      accountKey: accountB,
+      spaceId: undefined,
+    }),
+  ).toEqual({ accountKey: accountB, spaceId: undefined });
+
+  // QuickChat skips selection reconciliation while threads/home is undefined.
+  expect(resolveQuickChatSelectedThreadId("thread-a", undefined)).toBe("thread-a");
+  expect(resolveQuickChatSelectedThreadId(NEW_CHAT_THREAD_VALUE, undefined)).toBe(
+    NEW_CHAT_THREAD_VALUE,
+  );
+  expect(resolveQuickChatSelectedThreadId(undefined, undefined)).toBeUndefined();
+
+  // Per-target retry map preserves A even when B ALSO fails at run stage (A -> B -> A),
+  // AND editing a draft on New chat after a posted message never hijacks the old thread!
+  const retries: Record<string, PendingChatRetry> = {
+    [chatRetryTargetKey("thread-a")]: {
+      targetThreadId: "thread-a",
+      content: "Ship it",
+      progress: {
+        spaceId: "me",
+        threadId: "thread-a",
+        messageId: "msg-a-1",
+        messageSent: true,
+        locale: "en",
+        model: "gpt-5.5",
+      },
+    },
+    [chatRetryTargetKey("thread-b")]: {
+      targetThreadId: "thread-b",
+      content: "Ship it",
+      progress: {
+        spaceId: "me",
+        threadId: "thread-b",
+        messageId: "msg-b-1",
+        messageSent: true,
+        locale: "en",
+        model: "gpt-5.5",
+      },
+    },
+    [chatRetryTargetKey(undefined)]: {
+      targetThreadId: undefined,
+      content: "Original new chat",
+      progress: {
+        spaceId: "me",
+        threadId: "thread-new-1",
+        messageId: "msg-new-1",
+        messageSent: true,
+        locale: "en",
+        model: "gpt-5.5",
+      },
+    },
+  };
+  expect(
+    resolveChatRetryProgressForTarget(retries, "thread-a", "Ship it")?.progress,
+  ).toEqual(retries["thread-a"].progress);
+  expect(
+    resolveChatRetryProgressForTarget(retries, "thread-b", "Ship it")?.progress,
+  ).toEqual(retries["thread-b"].progress);
+  // Edited unrelated draft on New chat does NOT hijack thread-new-1.
+  expect(
+    resolveChatRetryProgressForTarget(retries, undefined, "Unrelated new draft"),
+  ).toBeUndefined();
+  // Unchanged New chat draft still matches both New chat and auto-selected thread-new-1.
+  expect(
+    resolveChatRetryProgressForTarget(retries, "thread-new-1", "Original new chat"),
+  ).toEqual({
+    key: NEW_CHAT_THREAD_VALUE,
+    progress: retries[NEW_CHAT_THREAD_VALUE].progress,
+  });
+
+  // Verify the actual retry request against thread-a skips POST /messages and only runs POST /runs.
+  const requests: string[] = [];
+  const resumeA = resolveChatRetryProgressForTarget(
+    retries,
+    "thread-a",
+    "Ship it",
+  )?.progress;
+  const resumed = await createTakosMobileChatMessage({
+    session,
+    content: "Ship it",
+    spaceId: resumeA?.spaceId,
+    threadId: "thread-a",
+    resume: resumeA,
+    fetch: async (input, init) => {
+      const url = new URL(String(input));
+      requests.push(`${init?.method ?? "GET"} ${url.pathname}`);
+      if (url.pathname === "/api/threads/thread-a/runs") {
+        return json({ run: { id: "run-retry-1" } });
+      }
+      return json({}, 404);
+    },
+  });
+  expect(resumed.messageId).toBe("msg-a-1");
+  expect(resumed.runId).toBe("run-retry-1");
+  expect(requests).toEqual(["POST /api/threads/thread-a/runs"]);
+
+  // Verify main.tsx wires retained home, definitive failure invalidation,
+  // per-target QuickChat retries, undefined home guard, and no retry wipe in <select> onChange.
+  const mainSource = readFileSync(
+    new URL("../src/main.tsx", import.meta.url),
+    "utf8",
+  );
+  expect(mainSource).toContain("resolveRetainedHomeSnapshot(");
+  expect(mainSource).toContain("isDefinitiveHomeLoadFailure(");
+  expect(mainSource).toContain("resolveChatRetryProgressForTarget(");
+  expect(mainSource).toContain("if (!props.home) return;");
+  const selectMatch = mainSource.match(
+    /name="chat-target"[\s\S]*?onChange=\{\(event\) => \{([\s\S]*?)\}\}/u,
+  );
+  expect(selectMatch).not.toBeNull();
+  expect(selectMatch![1]).not.toContain("setPendingRetry");
+  expect(selectMatch![1]).not.toContain("setPendingRetries");
+});
+
+test("R4 #4a [P2]: recentThreads refresh invalidates collapsed stale details, detects deletions, and refreshes expanded stale details", () => {
+  const m1 = { id: "m1", sequence: 1, role: "user" as const, text: "Hi" };
+  const m2 = { id: "m2", sequence: 2, role: "assistant" as const, text: "Hello" };
+  const m3 = { id: "m3", sequence: 3, role: "user" as const, text: "New message" };
+
+  const unchangedThread = {
+    id: "t-same",
+    title: "Same",
+    routePath: "/chat/me/t-same",
+    recentMessages: [m1, m2],
+    lastMessage: m2,
+  };
+  const expandedUpdatedThread = {
+    id: "t-expanded",
+    title: "Expanded",
+    routePath: "/chat/me/t-expanded",
+    recentMessages: [m1, m2, m3],
+    lastMessage: m3,
+  };
+  const expandedLoadingOlderThread = {
+    id: "t-loading-older",
+    title: "Loading older",
+    routePath: "/chat/me/t-loading-older",
+    recentMessages: [m1, m2, m3],
+    lastMessage: m3,
+  };
+  const collapsedUpdatedThread = {
+    id: "t-collapsed",
+    title: "Collapsed",
+    routePath: "/chat/me/t-collapsed",
+    recentMessages: [m1, m2, m3],
+    lastMessage: m3,
+  };
+
+  expect(
+    isThreadDetailStaleForPreview({ expanded: true, messages: [m1, m2] }, unchangedThread),
+  ).toBe(false);
+  expect(
+    isThreadDetailStaleForPreview({ expanded: true, messages: [m1, m2] }, expandedUpdatedThread),
+  ).toBe(true);
+  // Deleting m3 so latest becomes m2 (which already existed in cached detail) IS detected as stale.
+  expect(
+    isThreadDetailStaleForPreview({ expanded: true, messages: [m1, m2, m3] }, unchangedThread),
+  ).toBe(true);
+  // Editing the latest message text is detected as stale.
+  expect(
+    isThreadDetailStaleForPreview(
+      { expanded: true, messages: [m1, m2] },
+      { ...unchangedThread, lastMessage: { ...m2, text: "Hello edited" } },
+    ),
+  ).toBe(true);
+  // Deleting all messages (no previewError) is detected as stale, whereas previewError is not.
+  expect(
+    isThreadDetailStaleForPreview(
+      { expanded: true, messages: [m1] },
+      { recentMessages: undefined, lastMessage: undefined },
+    ),
+  ).toBe(true);
+  expect(
+    isThreadDetailStaleForPreview(
+      { expanded: true, messages: [m1] },
+      { recentMessages: undefined, lastMessage: undefined, previewError: "503" },
+    ),
+  ).toBe(false);
+
+  const reconciled = reconcileThreadDetailsForRecentThreads(
+    {
+      "t-same": { expanded: true, messages: [m1, m2] },
+      "t-expanded": { expanded: true, messages: [m1, m2] },
+      "t-loading-older": { expanded: true, loadingOlder: true, messages: [m1, m2] },
+      "t-collapsed": { expanded: false, messages: [m1, m2] },
+    },
+    [
+      unchangedThread,
+      expandedUpdatedThread,
+      expandedLoadingOlderThread,
+      collapsedUpdatedThread,
+    ],
+  );
+
+  expect(reconciled.changed).toBe(true);
+  expect(reconciled.next["t-same"]?.stale).toBeUndefined();
+  expect(reconciled.next["t-expanded"]?.stale).toBe(true);
+  expect(reconciled.next["t-loading-older"]?.stale).toBe(true);
+  // Collapsed stale detail is invalidated so re-expanding refetches latest.
+  expect(reconciled.next["t-collapsed"]).toBeUndefined();
+  expect(reconciled.invalidatedThreadIds).toEqual(["t-collapsed"]);
+  // Only non-loading expanded stale threads trigger immediate refresh.
+  expect(reconciled.refreshThreads.map((t) => t.id)).toEqual(["t-expanded"]);
+
+  // Loading older preserves stale: true until a latest fetch succeeds.
+  const afterOlder = applyThreadDetailPageResult(
+    reconciled.next["t-loading-older"],
+    {
+      messages: [{ id: "m0", sequence: 0, role: "user", text: "Old" }],
+      total: 4,
+      limit: 2,
+      offset: 0,
+      hasOlder: false,
+    },
+    "older",
+  );
+  expect(afterOlder.stale).toBe(true);
+
+  const afterLatest = applyThreadDetailPageResult(
+    afterOlder,
+    {
+      messages: [m1, m2, m3],
+      total: 4,
+      limit: 3,
+      offset: 1,
+      hasOlder: true,
+      nextOlderOffset: 0,
+    },
+    "latest",
+  );
+  expect(afterLatest.stale).toBe(false);
+  expect(afterLatest.messages?.map((m) => m.id)).toEqual(["m0", "m1", "m2", "m3"]);
+
+  const mainSource = readFileSync(
+    new URL("../src/main.tsx", import.meta.url),
+    "utf8",
+  );
+  expect(mainSource).toContain("reconcileThreadDetailsForRecentThreads(");
+  expect(mainSource).toContain("if (!current.messages?.length || current.stale)");
+});
+
+test("R4 #4b [P2]: terminal run preview correlates strictly to assistant messages after submittedMessageId with bounded backward pagination", async () => {
+  const earlierTurn = [
+    { id: "m1", sequence: 1, role: "user" as const, text: "What is 2+2?" },
+    { id: "m2", sequence: 2, role: "assistant" as const, text: "4" },
+    { id: "m3", sequence: 3, role: "user" as const, text: "Deploy now" },
+  ];
+
+  // Failed run produced no assistant message after m3 -> must NEVER show "4".
+  expect(extractRunAssistantMessagesAfterSubmission(earlierTurn, "m3")).toEqual([]);
+  // Missing or unfound submittedMessageId fails closed.
+  expect(extractRunAssistantMessagesAfterSubmission(earlierTurn, undefined)).toEqual([]);
+  expect(extractRunAssistantMessagesAfterSubmission(earlierTurn, "m-missing")).toEqual([]);
+
+  // Completed run produced assistant replies strictly after m3.
+  const withReplies = [
+    ...earlierTurn,
+    { id: "m4", sequence: 4, role: "assistant" as const, text: "Deploying..." },
+    { id: "m5", sequence: 5, role: "assistant" as const, text: "Deployed!" },
+  ];
+  expect(
+    extractRunAssistantMessagesAfterSubmission(withReplies, "m3").map((m) => m.id),
+  ).toEqual(["m4", "m5"]);
+
+  // A later user turn stops attribution so a subsequent turn's reply is never attached to m3.
+  const withSubsequentTurn = [
+    ...earlierTurn,
+    { id: "m6", sequence: 4, role: "user" as const, text: "Try something else" },
+    { id: "m7", sequence: 5, role: "assistant" as const, text: "Different answer" },
+  ];
+  expect(
+    extractRunAssistantMessagesAfterSubmission(withSubsequentTurn, "m3"),
+  ).toEqual([]);
+
+  // Bounded backward pagination recovers a valid assistant answer even when >10
+  // intervening tool messages push submittedMessageId out of the newest page.
+  const rawServerMessages = [
+    { id: "m0", role: "assistant", content: "Earlier turn", sequence: 1 },
+    { id: "sub-1", role: "user", content: "Run tool chain", sequence: 2 },
+    ...Array.from({ length: 12 }, (_, index) => ({
+      id: `tool-${index + 1}`,
+      role: "tool",
+      content: `tool output ${index + 1}`,
+      sequence: index + 3,
+    })),
+    { id: "ans-1", role: "assistant", content: "Tool chain finished", sequence: 15 },
+  ];
+  const recoveredWithToolGap = await loadRunAssistantMessagesAfterSubmission({
+    submittedMessageId: "sub-1",
+    pageSize: 10,
+    maxPages: 5,
+    loadPage: ({ limit, offset, latest }) =>
+      loadTakosMobileThreadMessages({
+        session,
+        threadId: "t-tools",
+        limit,
+        offset,
+        latest,
+        fetch: async (input) => {
+          const url = new URL(String(input));
+          const reqOffset = Number(url.searchParams.get("offset") ?? "0");
+          const reqLimit = Number(url.searchParams.get("limit") ?? "10");
+          return json({
+            messages: rawServerMessages.slice(reqOffset, reqOffset + reqLimit),
+            offset: reqOffset,
+            limit: reqLimit,
+            total: rawServerMessages.length,
+          });
+        },
+      }),
+  });
+  expect(recoveredWithToolGap.map((m) => m.id)).toEqual(["ans-1"]);
+  expect(recoveredWithToolGap[0].text).toBe("Tool chain finished");
+
+  const mainSource = readFileSync(
+    new URL("../src/main.tsx", import.meta.url),
+    "utf8",
+  );
+  expect(mainSource).toContain("lastRunSubmittedMessageId");
+  expect(mainSource).toContain("loadRunAssistantMessagesAfterSubmission(");
+});
+
+test("R4 #4c [P2]: disjoint refreshed notification head (including empty filtered list) resets list and pagination cursor", () => {
+  const mk = (id: string, createdAt: string, unread = true) => ({
+    id,
+    title: `Notification ${id}`,
+    createdAt,
+    routePath: "/notifications",
+    unread,
+  });
+
+  const existing = [
+    mk("n10", "2026-06-30T10:10:00.000Z"),
+    mk("n9", "2026-06-30T10:09:00.000Z"),
+    mk("n8", "2026-06-30T10:08:00.000Z"),
+    mk("n7", "2026-06-30T10:07:00.000Z"),
+    mk("n6", "2026-06-30T10:06:00.000Z"),
+  ];
+  const oldCursor = { before: "2026-06-30T10:06:00.000Z", beforeId: "n6" };
+
+  // 1. Overlapping head (2 new arrivals + n10) preserves paginated tail and old cursor.
+  const overlappingHead = [
+    mk("n12", "2026-06-30T10:12:00.000Z"),
+    mk("n11", "2026-06-30T10:11:00.000Z"),
+    mk("n10", "2026-06-30T10:10:00.000Z", false),
+  ];
+  expect(isNotificationHeadDisjoint(existing, overlappingHead)).toBe(false);
+  const overlapping = reconcileNotificationInboxRefresh({
+    existing,
+    freshHead: overlappingHead,
+    preserveTail: true,
+    currentCursor: oldCursor,
+    freshCursor: { before: "2026-06-30T10:10:00.000Z", beforeId: "n10" },
+  });
+  expect(overlapping.resetPagination).toBe(false);
+  expect(overlapping.notifications.map((n) => n.id)).toEqual([
+    "n12",
+    "n11",
+    "n10",
+    "n9",
+    "n8",
+    "n7",
+    "n6",
+  ]);
+  expect(overlapping.notifications[2].unread).toBe(false);
+  expect(overlapping.cursor).toEqual(oldCursor);
+
+  // 2. Disjoint head (n14, n13, n12 arrived while n11 sits between n12 and n10):
+  //    MUST reset list + cursor so n11 is reachable via Load more!
+  const disjointHead = [
+    mk("n14", "2026-06-30T10:14:00.000Z"),
+    mk("n13", "2026-06-30T10:13:00.000Z"),
+    mk("n12", "2026-06-30T10:12:00.000Z"),
+  ];
+  const freshCursor = { before: "2026-06-30T10:12:00.000Z", beforeId: "n12" };
+  expect(isNotificationHeadDisjoint(existing, disjointHead)).toBe(true);
+  expect(reconcileInitialNotifications(existing, disjointHead)).toEqual(disjointHead);
+  const disjoint = reconcileNotificationInboxRefresh({
+    existing,
+    freshHead: disjointHead,
+    preserveTail: true,
+    currentCursor: oldCursor,
+    freshCursor,
+  });
+  expect(disjoint.resetPagination).toBe(true);
+  expect(disjoint.notifications.map((n) => n.id)).toEqual(["n14", "n13", "n12"]);
+  expect(disjoint.cursor).toEqual(freshCursor);
+
+  // 3. Empty filtered displayed list with an active pagination chain (preserveTail: true)
+  //    MUST also resetPagination so an in-flight loadMore cannot append stale pages.
+  const emptyExistingActivePagination = reconcileNotificationInboxRefresh({
+    existing: [],
+    freshHead: disjointHead,
+    preserveTail: true,
+    currentCursor: oldCursor,
+    freshCursor,
+  });
+  expect(emptyExistingActivePagination.resetPagination).toBe(true);
+  expect(emptyExistingActivePagination.notifications).toEqual(disjointHead);
+  expect(emptyExistingActivePagination.cursor).toEqual(freshCursor);
+
+  // 4. Empty fresh head also resets list and cursor.
+  const cleared = reconcileNotificationInboxRefresh({
+    existing,
+    freshHead: [],
+    preserveTail: true,
+    currentCursor: oldCursor,
+    freshCursor: undefined,
+  });
+  expect(cleared.resetPagination).toBe(true);
+  expect(cleared.notifications).toEqual([]);
+  expect(cleared.cursor).toBeUndefined();
+
+  const mainSource = readFileSync(
+    new URL("../src/main.tsx", import.meta.url),
+    "utf8",
+  );
+  expect(mainSource).toContain("reconcileNotificationInboxRefresh(");
+  expect(mainSource).toContain("paginationGeneration");
+});
+
+test("R4 #4d [P2]: Capsule retry recovers Installed Apps alongside Capsules without breaking when /api/apps fails", async () => {
+  const chatTarget = { spaceId: "me", spaceName: "Personal" };
+  const requests: string[] = [];
+
+  const recoveredBoth = await loadCapsulesWithAppsRecovery({
+    loadCapsules: () =>
+      loadTakosMobileCapsulesSection({
+        session,
+        spaceId: chatTarget.spaceId,
+        fetch: async (input) => {
+          const url = new URL(String(input));
+          requests.push(url.pathname);
+          return json({
+            capsules: [
+              { capsule_id: "cap-1", name: "Notes", status: "ready" },
+            ],
+          });
+        },
+      }),
+    loadApps: (capsules) =>
+      loadTakosMobileAppsSection({
+        session,
+        chatTarget,
+        capsules,
+        fetch: async (input) => {
+          const url = new URL(String(input));
+          requests.push(url.pathname);
+          return json({
+            apps: [
+              {
+                id: "ui-1",
+                owner_kind: "Capsule",
+                owner_id: "cap-1",
+                interface_type: "interface.ui.surface",
+                interface_version: "1",
+                name: "Notes App",
+                url: "/apps/notes",
+              },
+            ],
+          });
+        },
+      }),
+  });
+
+  expect(recoveredBoth?.capsules).toHaveLength(1);
+  expect(recoveredBoth?.apps).toHaveLength(1);
+  expect(recoveredBoth?.apps?.[0].name).toBe("Notes App");
+  expect(recoveredBoth?.appsError).toBeUndefined();
+  // Passing recovered capsules into loadTakosMobileAppsSection avoids duplicate /capsules GET.
+  expect(requests).toEqual(["/api/spaces/me/capsules", "/api/apps"]);
+
+  // If /api/apps fails during Capsule retry, Capsules still recovers via onCapsulesLoaded
+  // and appsError is surfaced for independent Installed Apps retry.
+  let capsulesApplied = false;
+  const recoveredCapsulesOnly = await loadCapsulesWithAppsRecovery({
+    loadCapsules: async () => [
+      {
+        id: "cap-1",
+        name: "Notes",
+        spaceId: "me",
+        status: "ready",
+        routePath: "/apps/cap-1",
+      },
+    ],
+    onCapsulesLoaded: () => {
+      capsulesApplied = true;
+      return true;
+    },
+    loadApps: (capsules) =>
+      loadTakosMobileAppsSection({
+        session,
+        chatTarget,
+        capsules,
+        fetch: async () => json({ error: "apps_503" }, 503),
+      }),
+  });
+  expect(capsulesApplied).toBe(true);
+  expect(recoveredCapsulesOnly?.capsules).toHaveLength(1);
+  expect(recoveredCapsulesOnly?.apps).toBeUndefined();
+  expect(recoveredCapsulesOnly?.appsError).toContain("503");
+
+  // Stale epoch/version aborts before calling loadApps.
+  let loadAppsCalled = false;
+  const aborted = await loadCapsulesWithAppsRecovery({
+    loadCapsules: async () => [],
+    onCapsulesLoaded: () => false,
+    loadApps: async (capsules) => {
+      loadAppsCalled = true;
+      return { capsules, apps: [] };
+    },
+  });
+  expect(aborted).toBeUndefined();
+  expect(loadAppsCalled).toBe(false);
+
+  const mainSource = readFileSync(
+    new URL("../src/main.tsx", import.meta.url),
+    "utf8",
+  );
+  expect(mainSource).toContain("loadCapsulesWithAppsRecovery(");
+  expect(mainSource).toContain("capsulesAppsRequestGeneration");
+});
+
+test("R4 review pass-2 regressions: definitive home failures beat fast 503, retry pruning isolates empty vs sent entries, deleted latest messages are pruned, and assistant pagination stops on account switch", async () => {
+  // P1 #3: Fast notifications 503 must NEVER mask a concurrent spaces 403 or empty workspace.
+  await expect(
+    loadTakosMobileHome(session, {
+      fetch: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/api/notifications?limit=3")) {
+          return json({ error: "notif_503" }, 503);
+        }
+        if (url.endsWith("/api/spaces")) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          return json({ error: "forbidden" }, 403);
+        }
+        return json({});
+      },
+    }),
+  ).rejects.toMatchObject({ status: 403 });
+
+  await expect(
+    loadTakosMobileHome(session, {
+      fetch: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/api/notifications?limit=3")) {
+          return json({ error: "notif_503" }, 503);
+        }
+        if (url.endsWith("/api/spaces")) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          return json({ spaces: [] });
+        }
+        return json({});
+      },
+    }),
+  ).rejects.toBeInstanceOf(TakosMobileWorkspaceUnavailableError);
+
+  // P1 #2: Direct send succeeding on T1 drops stale empty-thread __new__ placeholder pointing at T1.
+  const withEmptyNewPlaceholder: Record<string, PendingChatRetry> = {
+    [NEW_CHAT_THREAD_VALUE]: {
+      targetThreadId: undefined,
+      content: "Original empty",
+      progress: { spaceId: "me", threadId: "T1", locale: "en", model: "gpt-5.5" },
+    },
+  };
+  const afterDirectSendToT1 = prunePendingRetriesAfterSuccess(
+    withEmptyNewPlaceholder,
+    { succeededKey: "T1", threadId: "T1" },
+  );
+  expect(afterDirectSendToT1[NEW_CHAT_THREAD_VALUE]).toBeUndefined();
+
+  // P2 #5: Resuming __new__'s failed-run retry through T1 preserves a distinct sent retry on T1.
+  const withDistinctSentRetries: Record<string, PendingChatRetry> = {
+    [NEW_CHAT_THREAD_VALUE]: {
+      targetThreadId: undefined,
+      content: "First message",
+      progress: {
+        spaceId: "me",
+        threadId: "T1",
+        messageId: "m1",
+        messageSent: true,
+      },
+    },
+    T1: {
+      targetThreadId: "T1",
+      content: "Second message",
+      progress: {
+        spaceId: "me",
+        threadId: "T1",
+        messageId: "m2",
+        messageSent: true,
+      },
+    },
+  };
+  const afterResumingNewChat = prunePendingRetriesAfterSuccess(
+    withDistinctSentRetries,
+    { succeededKey: NEW_CHAT_THREAD_VALUE, threadId: "T1" },
+  );
+  expect(afterResumingNewChat[NEW_CHAT_THREAD_VALUE]).toBeUndefined();
+  expect(afterResumingNewChat.T1).toEqual(withDistinctSentRetries.T1);
+
+  // P2 #6: Deleting message 16 and refreshing "latest" drops m16 and accepts authoritative total 15.
+  const full16 = Array.from({ length: 16 }, (_, index) => ({
+    id: `m${index + 1}`,
+    sequence: index + 1,
+    role: (index % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+    text: `Message ${index + 1}`,
+  }));
+  const refreshedAfterDelete = applyThreadDetailPageResult(
+    {
+      expanded: true,
+      messages: full16,
+      total: 16,
+      offset: 0,
+      limit: 8,
+      hasOlder: false,
+    },
+    {
+      messages: full16.slice(7, 15), // m8..m15 (m16 deleted!)
+      total: 15,
+      offset: 7,
+      limit: 8,
+      hasOlder: true,
+      nextOlderOffset: 0,
+    },
+    "latest",
+  );
+  expect(refreshedAfterDelete.total).toBe(15);
+  expect(refreshedAfterDelete.messages).toHaveLength(15);
+  expect(refreshedAfterDelete.messages?.map((m) => m.id)).toEqual(
+    full16.slice(0, 15).map((m) => m.id),
+  );
+
+  // P2 #4: Assistant backward pagination checks shouldContinue() before fetching page 2.
+  let pageCalls = 0;
+  let stillActive = true;
+  const abortedAcrossSwitch = await loadRunAssistantMessagesAfterSubmission({
+    submittedMessageId: "sub-old",
+    shouldContinue: () => stillActive,
+    loadPage: async () => {
+      pageCalls += 1;
+      // Simulate account switch while page 1 is in flight!
+      stillActive = false;
+      return {
+        messages: [{ id: "m99", sequence: 99, role: "assistant", text: "Answer" }],
+        total: 40,
+        offset: 20,
+        limit: 20,
+        hasOlder: true,
+        nextOlderOffset: 0,
+      };
+    },
+  });
+  expect(pageCalls).toBe(1);
+  expect(abortedAcrossSwitch).toEqual([]);
+
+  // P2 #6 (filtered timeline with 9 tool rows): raw offset != filtered length,
+  // deleting m16 and refreshing "latest" still drops m16 and accepts total 15.
+  const filteredWithTools = [
+    { id: "m1", sequence: 1, role: "user" as const, text: "Start" },
+    ...Array.from({ length: 6 }, (_, index) => ({
+      id: `m${index + 11}`,
+      sequence: index + 11,
+      role: (index % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+      text: `Message ${index + 11}`,
+    })),
+  ]; // 7 filtered messages across 16 raw rows (9 tool rows between m1 and m11)
+  const refreshedFilteredAfterDelete = applyThreadDetailPageResult(
+    {
+      expanded: true,
+      messages: filteredWithTools,
+      total: 16,
+      offset: 0,
+      limit: 8,
+      hasOlder: false,
+    },
+    {
+      messages: filteredWithTools.slice(1, 6), // m11..m15 (m16 deleted!)
+      total: 15,
+      offset: 7,
+      limit: 8,
+      hasOlder: true,
+      nextOlderOffset: 0,
+    },
+    "latest",
+  );
+  expect(refreshedFilteredAfterDelete.total).toBe(15);
+  expect(refreshedFilteredAfterDelete.messages?.map((m) => m.id)).toEqual([
+    "m1",
+    "m11",
+    "m12",
+    "m13",
+    "m14",
+    "m15",
+  ]);
+
+  // Empty-thread placeholder pruning works independently of send success (e.g. on
+  // POST /messages + run 503 or cross-composer inline reply persistence).
+  expect(
+    pruneEmptyThreadPlaceholders(withEmptyNewPlaceholder, "T1")[
+      NEW_CHAT_THREAD_VALUE
+    ],
+  ).toBeUndefined();
+  expect(pruneEmptyThreadPlaceholders(withDistinctSentRetries, "T1")).toBe(
+    withDistinctSentRetries,
+  );
+
+  // P1 #1, P1 #2, P2 #4 & P2 #7: Verify main.tsx wires definitive invalidation
+  // epoch/retrying reset, cross-composer placeholder retirement, hidden thread guard,
+  // and memoized notification head/cursor.
+  const mainSource = readFileSync(
+    new URL("../src/main.tsx", import.meta.url),
+    "utf8",
+  );
+  expect(mainSource).toContain("homeInvalidated={!allowHomeRetention()}");
+  expect(mainSource).toContain("hasHiddenThreadSelection");
+  expect(mainSource).toContain("homeInvalidationState");
+  expect(mainSource).toContain("notifyThreadPopulated");
+  expect(mainSource).toContain("pruneEmptyThreadPlaceholders(");
+  expect(mainSource).toContain("EMPTY_NOTIFICATIONS");
+  expect(mainSource).toContain("[initialNotificationsMemo, initialCursorMemo]");
 });

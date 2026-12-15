@@ -172,7 +172,7 @@ test("CI and native preflight workflows pin mobile-kit, takos, and actions consi
     return { raw, doc: parseYaml(raw) };
   };
 
-  const expectedKitRef = "310285d47cb1fe8cacb4e4be49e26281250fb9e8";
+  const expectedKitRef = "b9d82f8e91c27175f4bbd8d7bc7ca6d2b3625a61";
   const expectedTakosRef = "d88bf3978b1ec883aa2f72c85cc3fc479a311266";
   const ci = readWorkflow("ci.yml");
   const mobileNative = readWorkflow("mobile-native-preflight.yml");

@@ -257,16 +257,22 @@ public final class MobilePushPlugin: Plugin {
             invoke.reject("Unsupported mobile push event.")
             return
         }
-        let pending: [JSObject]
-        stateLock.lock()
-        suppressedEvents.remove(request.event)
-        activatedEvents.insert(request.event)
-        pending = pendingEvents.removeValue(forKey: request.event) ?? []
-        stateLock.unlock()
-        for payload in pending {
-            trigger(request.event, data: payload)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                invoke.reject("APNs bridge is unavailable.")
+                return
+            }
+            let pending: [JSObject]
+            self.stateLock.lock()
+            self.suppressedEvents.remove(request.event)
+            self.activatedEvents.insert(request.event)
+            pending = self.pendingEvents.removeValue(forKey: request.event) ?? []
+            self.stateLock.unlock()
+            for payload in pending {
+                self.emitEvent(request.event, data: payload)
+            }
+            invoke.resolve()
         }
-        invoke.resolve()
     }
 
     @objc public func deactivateEvent(_ invoke: Invoke) throws {
@@ -275,15 +281,21 @@ public final class MobilePushPlugin: Plugin {
             invoke.reject("Unsupported mobile push event.")
             return
         }
-        stateLock.lock()
-        // Suppress this event after listener teardown so notifications from a
-        // signed-out session are dropped instead of being queued for the next
-        // account/session.
-        activatedEvents.remove(request.event)
-        suppressedEvents.insert(request.event)
-        pendingEvents.removeValue(forKey: request.event)
-        stateLock.unlock()
-        invoke.resolve()
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                invoke.reject("APNs bridge is unavailable.")
+                return
+            }
+            self.stateLock.lock()
+            // Suppress this event after listener teardown so notifications from a
+            // signed-out session are dropped instead of being queued for the next
+            // account/session.
+            self.activatedEvents.remove(request.event)
+            self.suppressedEvents.insert(request.event)
+            self.pendingEvents.removeValue(forKey: request.event)
+            self.stateLock.unlock()
+            invoke.resolve()
+        }
     }
 
     fileprivate func isSessionPushSuppressed() -> Bool {
@@ -391,21 +403,41 @@ public final class MobilePushPlugin: Plugin {
     }
 
     private func publish(event: String, payload: JSObject) {
-        let shouldTrigger: Bool
-        stateLock.lock()
-        let isSuppressed = suppressedEvents.contains(event)
-        shouldTrigger = !isSuppressed && activatedEvents.contains(event)
-        if !isSuppressed && !shouldTrigger {
-            var queue = pendingEvents[event] ?? []
-            if event == tokenRefreshEvent { queue.removeAll() }
-            if queue.count >= maximumPendingEvents {
-                queue.removeFirst(queue.count - maximumPendingEvents + 1)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            let shouldTrigger: Bool
+            self.stateLock.lock()
+            let isSuppressed = self.suppressedEvents.contains(event)
+            let isStaleTokenRefresh =
+                event == tokenRefreshEvent && !self.registrationRequested
+            shouldTrigger =
+                !isSuppressed &&
+                !isStaleTokenRefresh &&
+                self.activatedEvents.contains(event)
+            if !isSuppressed && !isStaleTokenRefresh && !shouldTrigger {
+                var queue = self.pendingEvents[event] ?? []
+                if event == tokenRefreshEvent { queue.removeAll() }
+                if queue.count >= maximumPendingEvents {
+                    queue.removeFirst(queue.count - maximumPendingEvents + 1)
+                }
+                queue.append(payload)
+                self.pendingEvents[event] = queue
             }
-            queue.append(payload)
-            pendingEvents[event] = queue
+            self.stateLock.unlock()
+            if shouldTrigger {
+                self.emitEvent(event, data: payload)
+            }
         }
-        stateLock.unlock()
-        if shouldTrigger { trigger(event, data: payload) }
+    }
+
+    private func emitEvent(_ event: String, data: JSObject) {
+        if Thread.isMainThread {
+            trigger(event, data: data)
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.trigger(event, data: data)
+            }
+        }
     }
 
     private func tokenPayload(_ token: String, environment: String) -> JSObject {

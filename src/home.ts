@@ -58,7 +58,15 @@ export interface TakosMobileHome {
 
 export interface TakosMobileChatTarget {
   readonly spaceId: string;
+  readonly spaceIdentity?: string;
   readonly spaceName?: string;
+}
+
+export class TakosMobileWorkspaceUnavailableError extends Error {
+  constructor(message = "No Takos workspace is available.") {
+    super(message);
+    this.name = "TakosMobileWorkspaceUnavailableError";
+  }
 }
 
 export interface TakosMobileThreadPreview {
@@ -116,13 +124,53 @@ export async function loadTakosMobileHome(
   options: { readonly fetch?: FetchLike } = {},
 ): Promise<TakosMobileHome> {
   const client = createMobileApiClient({ session, fetch: options.fetch });
-  const [me, spaces, unread, notifications] = await Promise.all([
-    client.json<TakosMe>("/api/auth/me"),
-    client.json<TakosSpaces>("/api/spaces"),
-    client.json<TakosUnread>("/api/notifications/unread-count"),
-    client.json<TakosNotifications>("/api/notifications?limit=3"),
-  ]);
-  const chatTarget = summarizeChatTarget(spaces?.spaces);
+  const [meResult, spacesResult, unreadResult, notificationsResult] =
+    await Promise.allSettled([
+      client.json<TakosMe>("/api/auth/me"),
+      client.json<TakosSpaces>("/api/spaces"),
+      client.json<TakosUnread>("/api/notifications/unread-count"),
+      client.json<TakosNotifications>("/api/notifications?limit=3"),
+    ]);
+
+  // Surface definitive authorization (401/403) and workspace-unavailable
+  // failures ahead of any concurrent transient 5xx so a fast transient error
+  // on notifications/unread never masks workspace invalidation.
+  for (const settled of [
+    meResult,
+    spacesResult,
+    unreadResult,
+    notificationsResult,
+  ]) {
+    if (settled.status === "rejected" && isAuthorizationError(settled.reason)) {
+      throw settled.reason;
+    }
+  }
+
+  const validatedSpacesChatTarget =
+    spacesResult.status === "fulfilled" &&
+    Array.isArray(spacesResult.value?.spaces)
+      ? summarizeChatTarget(spacesResult.value.spaces)
+      : undefined;
+
+  for (const settled of [
+    meResult,
+    spacesResult,
+    unreadResult,
+    notificationsResult,
+  ]) {
+    if (settled.status === "rejected") {
+      throw settled.reason;
+    }
+  }
+
+  const me = (meResult as PromiseFulfilledResult<TakosMe>).value;
+  const spaces = (spacesResult as PromiseFulfilledResult<TakosSpaces>).value;
+  const unread = (unreadResult as PromiseFulfilledResult<TakosUnread>).value;
+  const notifications = (
+    notificationsResult as PromiseFulfilledResult<TakosNotifications>
+  ).value;
+  const chatTarget =
+    validatedSpacesChatTarget ?? summarizeChatTarget(spaces?.spaces);
   let threads: TakosThreads | undefined;
   let agentTasks: TakosAgentTasks | undefined;
   let memories: TakosMemories | undefined;
@@ -612,15 +660,15 @@ function summarizeChatTarget(
   spaces: readonly unknown[] | undefined,
 ): TakosMobileChatTarget | undefined {
   if (!Array.isArray(spaces)) {
-    throw new Error("No Takos workspace is available.");
+    throw new TakosMobileWorkspaceUnavailableError();
   }
   const defaultSpaces = spaces.filter(isDefaultSpace);
   if (defaultSpaces.length !== 1) {
-    throw new Error("No Takos workspace is available.");
+    throw new TakosMobileWorkspaceUnavailableError();
   }
   const target = summarizeSpaceAsChatTarget(defaultSpaces[0]);
   if (!target) {
-    throw new Error("No Takos workspace is available.");
+    throw new TakosMobileWorkspaceUnavailableError();
   }
   return target;
 }
@@ -635,8 +683,13 @@ function summarizeSpaceAsChatTarget(
       ? "me"
       : (mobileOptionalText(record.slug) ?? mobileOptionalText(record.id));
   if (!spaceId) return undefined;
+  const spaceIdentity =
+    mobileOptionalText(record.id) ??
+    mobileOptionalText(record.slug) ??
+    spaceId;
   return {
     spaceId,
+    ...(spaceIdentity !== spaceId ? { spaceIdentity } : {}),
     spaceName: mobileOptionalText(record.name),
   };
 }

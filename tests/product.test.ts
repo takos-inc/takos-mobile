@@ -5,16 +5,14 @@ import {
   createHostCenterHref,
   createMobileClientController,
   createTakosumiAppConnectHref,
+  createTauriRoutedFetch,
+  installTauriSafeGlobalFetch,
   parseMobileConnectInput,
   parseTakosumiConnectCallback,
   takosumiAppHandoffFromSearch,
 } from "@takosjp/mobile-kit";
 
 import { takosMobileClientCopy, takosMobileShellCopy } from "../src/copy.ts";
-import {
-  createTauriRoutedFetch,
-  isTauriInternalOrLocalRequest,
-} from "../src/native.ts";
 import { productAdapter } from "../src/product.ts";
 import { inspectOpaqueRgbPng } from "../scripts/inspect-ios-app.mjs";
 
@@ -166,8 +164,11 @@ test("Takos mobile hardens redirect guard, biometric status, CSP, viewport safe-
     };
   };
 
-  expect(nativeSource).toContain("createTauriSafeFetch(");
+  expect(nativeSource).toContain("installTauriSafeGlobalFetch");
   expect(nativeSource).toContain("installTauriSafeGlobalFetch(tauriFetch)");
+  expect(nativeSource).not.toContain("export function createTauriRoutedFetch");
+  expect(nativeSource).not.toContain("export function installTauriSafeGlobalFetch");
+  expect(nativeSource).not.toMatch(/\bglobalThis\.fetch\s*=/u);
   expect(nativeSource).toContain("checkStatus");
   expect(html).toContain("viewport-fit=cover");
   // No inline <script> blocks (all script tags must have an external src).
@@ -258,23 +259,7 @@ test("All checked-in iOS AppIcons are opaque RGB PNGs (colorType=2, no alpha/tRN
   }
 });
 
-test("Tauri routed global fetch preserves WebView IPC transport without recursion while blocking external redirects", async () => {
-  expect(
-    isTauriInternalOrLocalRequest("ipc://localhost/plugin%3Astore%7Cload"),
-  ).toBe(true);
-  expect(
-    isTauriInternalOrLocalRequest("http://ipc.localhost/plugin%3Ahttp%7Cfetch"),
-  ).toBe(true);
-  expect(isTauriInternalOrLocalRequest("tauri://localhost/assets/logo.svg")).toBe(
-    true,
-  );
-  expect(
-    isTauriInternalOrLocalRequest("/assets/logo.svg", "tauri://localhost/"),
-  ).toBe(true);
-  expect(isTauriInternalOrLocalRequest("https://takos.example/api/spaces")).toBe(
-    false,
-  );
-
+test("mobile-kit installTauriSafeGlobalFetch preserves WebView IPC transport without recursion while blocking external redirects", async () => {
   let ipcFetchCalls = 0;
   let nativeFetchCalls = 0;
   let observedMaxRedirections: number | undefined;
@@ -284,14 +269,19 @@ test("Tauri routed global fetch preserves WebView IPC transport without recursio
   // from inside plugin:http|fetch and plugin:store|load.
   const simulatedWebViewFetch = async (input: RequestInfo | URL) => {
     ipcFetchCalls += 1;
-    expect(ipcFetchCalls).toBeLessThanOrEqual(3);
+    expect(ipcFetchCalls).toBeLessThanOrEqual(4);
     const url =
       typeof input === "string"
         ? input
         : input instanceof URL
           ? input.href
           : input.url;
-    expect(url.startsWith("ipc://localhost/")).toBe(true);
+    expect(
+      url.startsWith("ipc://localhost/") ||
+        url.startsWith("http://ipc.localhost/") ||
+        url.startsWith("tauri://localhost/") ||
+        url === "/assets/logo.svg",
+    ).toBe(true);
     return new Response(JSON.stringify({ ok: true }), { status: 200 });
   };
 
@@ -311,18 +301,30 @@ test("Tauri routed global fetch preserves WebView IPC transport without recursio
     return new Response(JSON.stringify({ spaces: [] }), { status: 200 });
   };
 
-  routedFetch = createTauriRoutedFetch({
-    webViewFetch: simulatedWebViewFetch,
-    nativeFetch: simulatedTauriHttpFetch,
-    getBaseHref: () => "tauri://localhost/",
-  }) as typeof fetch;
+  const target = { fetch: simulatedWebViewFetch as typeof fetch };
+  const baseHref = () => "tauri://localhost/";
+  const installed = installTauriSafeGlobalFetch(simulatedTauriHttpFetch, {
+    target,
+    baseHref,
+  });
+  expect(installed.installed).toBe(true);
+  routedFetch = target.fetch;
 
-  // 1. Direct Tauri store IPC goes straight to WebView fetch (0 nativeFetch calls).
+  // Idempotent re-install returns the exact same routed fetch function.
+  const reinstalled = installTauriSafeGlobalFetch(simulatedTauriHttpFetch, {
+    target,
+    baseHref,
+  });
+  expect(reinstalled.fetch).toBe(installed.fetch);
+
+  // 1. Direct Tauri IPC & local asset URLs go straight to WebView fetch (0 nativeFetch calls).
   const storeRes = await routedFetch("ipc://localhost/plugin%3Astore%7Cload", {
     method: "POST",
   });
   expect(storeRes.status).toBe(200);
-  expect(ipcFetchCalls).toBe(1);
+  const localAssetRes = await routedFetch("/assets/logo.svg");
+  expect(localAssetRes.status).toBe(200);
+  expect(ipcFetchCalls).toBe(2);
   expect(nativeFetchCalls).toBe(0);
 
   // 2. External host request goes through safe native fetch (with maxRedirections: 0),
@@ -332,6 +334,22 @@ test("Tauri routed global fetch preserves WebView IPC transport without recursio
   });
   expect(apiRes.status).toBe(200);
   expect(nativeFetchCalls).toBe(1);
-  expect(ipcFetchCalls).toBe(2);
+  expect(ipcFetchCalls).toBe(3);
   expect(observedMaxRedirections).toBe(0);
+
+  // 3. Direct createTauriRoutedFetch also routes http://ipc.localhost natively.
+  const directRouted = createTauriRoutedFetch(simulatedTauriHttpFetch, {
+    nativeFetch: simulatedWebViewFetch,
+    baseHref: "tauri://localhost/",
+  });
+  const httpIpcRes = await directRouted(
+    "http://ipc.localhost/plugin%3Ahttp%7Cfetch",
+    { method: "POST" },
+  );
+  expect(httpIpcRes.status).toBe(200);
+  expect(ipcFetchCalls).toBe(4);
+  expect(nativeFetchCalls).toBe(1);
+
+  installed.restore();
+  expect(target.fetch).toBe(simulatedWebViewFetch);
 });

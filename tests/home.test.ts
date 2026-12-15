@@ -418,6 +418,7 @@ test("loadTakosMobileHome reads installed Capsules and authorized launcher surfa
       unreadNotifications: 3,
       chatTarget: {
         spaceId: "me",
+        spaceIdentity: "space-1",
         spaceName: "Personal",
       },
       threadList: [

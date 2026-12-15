@@ -674,6 +674,96 @@ test("native push event activation is an idempotent cross-session barrier", () =
   expect(androidSource).not.toContain("activeListeners");
 });
 
+test("R4 #3 [P2]: Android push checks pre-API-33 enabled state, binds live activityResultRegistry launcher, marshals publish onto main looper, and iOS serializes trigger onto main queue", () => {
+  const androidPlugin = readFileSync(
+    new URL(
+      "../src-tauri/plugins/mobile-push/android/src/main/java/MobilePushPlugin.kt",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const androidRuntime = readFileSync(
+    new URL(
+      "../src-tauri/plugins/mobile-push/android/src/main/java/MobilePushRuntime.kt",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+  const iosPlugin = readFileSync(
+    new URL(
+      "../src-tauri/plugins/mobile-push/ios/Sources/MobilePushPlugin.swift",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+
+  // Android < API 33 checks NotificationManagerCompat.areNotificationsEnabled() instead of unconditional true.
+  const requestPermissionStart = androidPlugin.indexOf("fun requestPermission(");
+  const getTokenStart = androidPlugin.indexOf("fun getToken(");
+  expect(requestPermissionStart).toBeGreaterThanOrEqual(0);
+  expect(getTokenStart).toBeGreaterThan(requestPermissionStart);
+  const requestPermissionBody = androidPlugin.slice(
+    requestPermissionStart,
+    getTokenStart,
+  );
+  expect(requestPermissionBody).toContain("Build.VERSION_CODES.TIRAMISU");
+  expect(requestPermissionBody).toContain("NotificationManagerCompat.from(liveActivity)");
+  expect(requestPermissionBody).toContain(".areNotificationsEnabled()");
+  expect(requestPermissionBody).not.toContain("resolvePermission(invoke, true)");
+
+  // Android >= API 33 binds ActivityResultLauncher to the live Activity's activityResultRegistry
+  // and unregisters/rebinds across Activity destroy/recreation instead of stale requestPermissionForAlias.
+  expect(androidPlugin).toContain("componentActivity.activityResultRegistry.register(");
+  expect(androidPlugin).toContain("ActivityResultContracts.RequestPermission()");
+  expect(androidPlugin).toContain("permissionLauncher?.unregister()");
+  expect(androidPlugin).toContain("bindPermissionLauncher(next)");
+  expect(androidPlugin).toContain("isChangingConfigurations");
+  expect(androidPlugin).toContain("restoredFromSavedStateActivities");
+  expect(androidPlugin).toContain("awaitingConfigChangeRestore");
+  expect(androidPlugin).toContain(
+    "cancelPending = permissionRequestInFlight && !canCarryPendingRequest",
+  );
+  expect(androidPlugin).not.toContain("requestPermissionForAlias");
+  expect(androidPlugin).not.toContain("@PermissionCallback");
+
+  // Android MobilePushRuntime marshals publish() target selection + queueing + emit onto main looper.
+  expect(androidRuntime).toContain("Handler(Looper.getMainLooper())");
+  const publishStart = androidRuntime.indexOf("fun publish(");
+  const activateStart = androidRuntime.indexOf("fun activate(");
+  expect(publishStart).toBeGreaterThanOrEqual(0);
+  expect(activateStart).toBeGreaterThan(publishStart);
+  const publishBody = androidRuntime.slice(publishStart, activateStart);
+  expect(publishBody).toContain("runOnMainLooper {");
+  expect(publishBody.indexOf("runOnMainLooper {")).toBeLessThan(
+    publishBody.indexOf("synchronized(this)"),
+  );
+  expect(publishBody).toContain("target?.emit(event, payload)");
+
+  // iOS MobilePushPlugin serializes ALL trigger(...) calls onto DispatchQueue.main via emitEvent.
+  const directTriggerCalls = [...iosPlugin.matchAll(/\btrigger\(/gu)];
+  expect(directTriggerCalls.length).toBe(2); // Both inside emitEvent (main-thread fast path + DispatchQueue.main.async)
+  const emitEventStart = iosPlugin.indexOf("private func emitEvent(");
+  expect(emitEventStart).toBeGreaterThanOrEqual(0);
+  for (const match of directTriggerCalls) {
+    expect(match.index).toBeGreaterThan(emitEventStart);
+  }
+  const iosActivateStart = iosPlugin.indexOf("func activateEvent(");
+  const iosDeactivateStart = iosPlugin.indexOf("func deactivateEvent(");
+  const iosPublishStart = iosPlugin.indexOf("private func publish(");
+  expect(
+    iosPlugin.slice(iosActivateStart, iosDeactivateStart),
+  ).toContain("DispatchQueue.main.async");
+  expect(
+    iosPlugin.slice(iosActivateStart, iosDeactivateStart),
+  ).toContain("self.emitEvent(request.event, data: payload)");
+  expect(
+    iosPlugin.slice(iosPublishStart, emitEventStart),
+  ).toContain("DispatchQueue.main.async");
+  expect(
+    iosPlugin.slice(iosPublishStart, emitEventStart),
+  ).toContain("self.emitEvent(event, data: payload)");
+});
+
 function listener(onUnregister: () => void = () => undefined): PluginListener {
   return {
     plugin: "mobile-push",

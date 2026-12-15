@@ -4,16 +4,20 @@ import android.Manifest
 import android.app.Activity
 import android.app.Application
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.webkit.WebView
+import androidx.activity.ComponentActivity
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
-import app.tauri.annotation.Permission
-import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
@@ -21,9 +25,12 @@ import app.tauri.plugin.Plugin
 import com.google.firebase.FirebaseApp
 import com.google.firebase.installations.FirebaseInstallations
 import com.google.firebase.messaging.FirebaseMessaging
+import java.util.Collections
+import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
-private const val NOTIFICATION_PERMISSION_ALIAS = "notifications"
+private const val NOTIFICATION_PERMISSION_LAUNCHER_KEY =
+    "jp.takos.mobile.push.POST_NOTIFICATIONS"
 private const val TAP_HANDLED_EXTRA = "jp.takos.mobile.push.TAP_HANDLED"
 private const val MAX_INSTALLATION_ID_LENGTH = 4096
 private const val REGISTRATION_REQUEST_TIMEOUT_MILLIS = 20_000L
@@ -33,19 +40,20 @@ class PushEventRequest {
     var event: String = ""
 }
 
-@TauriPlugin(
-    permissions = [
-        Permission(
-            strings = [Manifest.permission.POST_NOTIFICATIONS],
-            alias = NOTIFICATION_PERMISSION_ALIAS,
-        ),
-    ],
-)
+@TauriPlugin
 class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val hostActivityClass = activity.javaClass
     private val lifecycleRegistered = AtomicBoolean(false)
     @Volatile
     private var currentActivity: Activity = activity
+    private var boundPermissionActivity: ComponentActivity? = null
+    private var permissionLauncher: ActivityResultLauncher<String>? = null
+    private val pendingPermissionInvokes = mutableListOf<Invoke>()
+    private var permissionRequestInFlight = false
+    private val restoredFromSavedStateActivities: MutableSet<Activity> =
+        Collections.newSetFromMap(WeakHashMap())
+    private var awaitingConfigChangeRestore = false
 
     private val activityLifecycleCallbacks =
         object : Application.ActivityLifecycleCallbacks {
@@ -58,7 +66,13 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
                 // replacement's load() will retire this instance before
                 // onActivityResumed runs.
                 if (MobilePushRuntime.isRetired(this@MobilePushPlugin)) {
+                    awaitingConfigChangeRestore = false
+                    unbindPermissionLauncher(cancelPending = true)
                     next.application.unregisterActivityLifecycleCallbacks(this)
+                    return
+                }
+                if (next.javaClass == hostActivityClass && savedInstanceState != null) {
+                    restoredFromSavedStateActivities.add(next)
                 }
             }
 
@@ -80,23 +94,140 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
             ) {}
 
             override fun onActivityDestroyed(destroyed: Activity) {
-                if (destroyed === currentActivity) {
-                    MobilePushRuntime.detach(this@MobilePushPlugin)
-                }
+                handleActivityDestroyed(destroyed)
             }
         }
+
+    private fun runOnMainThread(block: () -> Unit) {
+        if (Looper.myLooper() === Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
+    private fun bindPermissionLauncher(
+        candidate: Activity,
+    ): ActivityResultLauncher<String>? {
+        val componentActivity = candidate as? ComponentActivity ?: return null
+        if (componentActivity.isDestroyed || componentActivity.isFinishing) {
+            if (boundPermissionActivity === componentActivity) {
+                if (componentActivity.isChangingConfigurations && permissionRequestInFlight) {
+                    awaitingConfigChangeRestore = true
+                }
+                unbindPermissionLauncher(
+                    onlyIfActivity = componentActivity,
+                    cancelPending = !componentActivity.isChangingConfigurations,
+                )
+            }
+            return null
+        }
+        val existing = permissionLauncher
+        if (boundPermissionActivity === componentActivity && existing != null) {
+            return existing
+        }
+        val restoredFromSavedState =
+            restoredFromSavedStateActivities.remove(componentActivity)
+        // Only carry an in-flight permission request across Activity rebinding
+        // when the replacement Activity was genuinely restored from a
+        // configuration change; independent Activity replacements have a fresh
+        // ActivityResultRegistry and must cancel stale invokes so future
+        // requests are never stuck behind permissionRequestInFlight.
+        val canCarryPendingRequest =
+            (boundPermissionActivity?.isChangingConfigurations == true ||
+                awaitingConfigChangeRestore) &&
+                restoredFromSavedState
+        awaitingConfigChangeRestore = false
+        unbindPermissionLauncher(
+            cancelPending = permissionRequestInFlight && !canCarryPendingRequest,
+        )
+        val launcher =
+            componentActivity.activityResultRegistry.register(
+                NOTIFICATION_PERMISSION_LAUNCHER_KEY,
+                ActivityResultContracts.RequestPermission(),
+            ) { granted ->
+                onNotificationPermissionResult(granted)
+            }
+        boundPermissionActivity = componentActivity
+        permissionLauncher = launcher
+        return launcher
+    }
+
+    private fun unbindPermissionLauncher(
+        onlyIfActivity: Activity? = null,
+        cancelPending: Boolean = false,
+    ) {
+        if (onlyIfActivity != null && boundPermissionActivity !== onlyIfActivity) {
+            return
+        }
+        permissionLauncher?.unregister()
+        permissionLauncher = null
+        boundPermissionActivity = null
+        if (cancelPending) {
+            rejectPendingPermissionInvokes(
+                "Notification permission request was cancelled.",
+            )
+        }
+    }
+
+    private fun onNotificationPermissionResult(granted: Boolean) {
+        val invokes = pendingPermissionInvokes.toList()
+        pendingPermissionInvokes.clear()
+        permissionRequestInFlight = false
+        for (pendingInvoke in invokes) {
+            resolvePermission(pendingInvoke, granted)
+        }
+    }
+
+    private fun rejectPendingPermissionInvokes(message: String) {
+        val invokes = pendingPermissionInvokes.toList()
+        pendingPermissionInvokes.clear()
+        permissionRequestInFlight = false
+        for (pendingInvoke in invokes) {
+            pendingInvoke.reject(message)
+        }
+    }
+
+    private fun handleActivityDestroyed(destroyed: Activity) {
+        restoredFromSavedStateActivities.remove(destroyed)
+        if (destroyed === boundPermissionActivity) {
+            if (destroyed.isChangingConfigurations && permissionRequestInFlight) {
+                awaitingConfigChangeRestore = true
+            } else if (!destroyed.isChangingConfigurations) {
+                awaitingConfigChangeRestore = false
+            }
+            unbindPermissionLauncher(
+                onlyIfActivity = destroyed,
+                cancelPending = !destroyed.isChangingConfigurations,
+            )
+        } else if (
+            destroyed.javaClass == hostActivityClass &&
+            boundPermissionActivity == null &&
+            !destroyed.isChangingConfigurations
+        ) {
+            awaitingConfigChangeRestore = false
+            rejectPendingPermissionInvokes(
+                "Notification permission request was cancelled.",
+            )
+        }
+        if (destroyed === currentActivity) {
+            MobilePushRuntime.detach(this)
+        }
+    }
 
     private fun adoptLiveActivityIfRetained(
         next: Activity,
         callbacks: Application.ActivityLifecycleCallbacks,
     ) {
         if (MobilePushRuntime.isRetired(this)) {
+            unbindPermissionLauncher(cancelPending = true)
             next.application.unregisterActivityLifecycleCallbacks(callbacks)
             return
         }
         if (next.javaClass != hostActivityClass) return
         val replacedActivity = next !== currentActivity
         currentActivity = next
+        bindPermissionLauncher(next)
         MobilePushRuntime.attach(
             this,
             resetListeners = replacedActivity,
@@ -112,6 +243,9 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
                 activityLifecycleCallbacks,
             )
         }
+        runOnMainThread {
+            bindPermissionLauncher(currentActivity)
+        }
         MobilePushRuntime.attach(this, resetListeners = true)
         handleNotificationTap(currentActivity.intent)
     }
@@ -125,45 +259,68 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
 
     override fun onRestart(activity: AppCompatActivity) {
         currentActivity = activity
+        bindPermissionLauncher(activity)
         MobilePushRuntime.attach(this)
         handleNotificationTap(activity.intent)
     }
 
     override fun onResume() {
         if (!currentActivity.isDestroyed && !currentActivity.isFinishing) {
+            bindPermissionLauncher(currentActivity)
             MobilePushRuntime.attach(this)
         }
         handleNotificationTap(currentActivity.intent)
     }
 
     override fun onDestroy(activity: AppCompatActivity) {
-        if (activity === currentActivity) {
-            MobilePushRuntime.detach(this)
-        }
+        handleActivityDestroyed(activity)
     }
 
     @Command
     fun requestPermission(invoke: Invoke) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            resolvePermission(invoke, true)
-            return
+        runOnMainThread {
+            val liveActivity = currentActivity
+            if (liveActivity.isDestroyed || liveActivity.isFinishing) {
+                invoke.reject("Activity is unavailable for notification permission request.")
+                return@runOnMainThread
+            }
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                val enabled =
+                    NotificationManagerCompat.from(liveActivity)
+                        .areNotificationsEnabled()
+                resolvePermission(invoke, enabled)
+                return@runOnMainThread
+            }
+            if (
+                ContextCompat.checkSelfPermission(
+                    liveActivity,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                ) == PackageManager.PERMISSION_GRANTED
+            ) {
+                val enabled =
+                    NotificationManagerCompat.from(liveActivity)
+                        .areNotificationsEnabled()
+                resolvePermission(invoke, enabled)
+                return@runOnMainThread
+            }
+            val launcher = bindPermissionLauncher(liveActivity)
+            if (launcher == null) {
+                invoke.reject("Activity is unavailable for notification permission request.")
+                return@runOnMainThread
+            }
+            pendingPermissionInvokes.add(invoke)
+            if (permissionRequestInFlight) {
+                return@runOnMainThread
+            }
+            permissionRequestInFlight = true
+            try {
+                launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } catch (_: IllegalStateException) {
+                rejectPendingPermissionInvokes(
+                    "Notification permission request is unavailable.",
+                )
+            }
         }
-        currentActivity.runOnUiThread {
-            requestPermissionForAlias(
-                NOTIFICATION_PERMISSION_ALIAS,
-                invoke,
-                "requestPermissionCallback",
-            )
-        }
-    }
-
-    @PermissionCallback
-    fun requestPermissionCallback(invoke: Invoke) {
-        val granted =
-            getPermissionState(NOTIFICATION_PERMISSION_ALIAS)
-                .toString()
-                .equals("granted", ignoreCase = true)
-        resolvePermission(invoke, granted)
     }
 
     @Command
@@ -280,15 +437,19 @@ class MobilePushPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun activateEvent(invoke: Invoke) {
         val event = validatedEvent(invoke) ?: return
-        MobilePushRuntime.activate(event, this)
-        invoke.resolve()
+        runOnMainThread {
+            MobilePushRuntime.activate(event, this)
+            invoke.resolve()
+        }
     }
 
     @Command
     fun deactivateEvent(invoke: Invoke) {
         val event = validatedEvent(invoke) ?: return
-        MobilePushRuntime.deactivate(event, this)
-        invoke.resolve()
+        runOnMainThread {
+            MobilePushRuntime.deactivate(event, this)
+            invoke.resolve()
+        }
     }
 
     internal fun emit(event: String, payload: JSObject) {

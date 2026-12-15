@@ -1,6 +1,7 @@
 import {
   appendUniqueMobileItemsById,
   appendUniqueMobileItemsByKey,
+  MobileApiError,
   mobileErrorMessage,
   type MobileSession,
 } from "@takosjp/mobile-kit";
@@ -9,7 +10,13 @@ import type {
   TakosMobileThreadMessagePreview,
   TakosMobileThreadMessagesPage,
 } from "./chat.ts";
-import type { TakosMobileHome } from "./home.ts";
+import {
+  TakosMobileWorkspaceUnavailableError,
+  type TakosMobileAppPreview,
+  type TakosMobileCapsulePreview,
+  type TakosMobileHome,
+  type TakosMobileThreadPreview,
+} from "./home.ts";
 import type {
   TakosMobileNotificationChannel,
   TakosMobileNotificationPreferences,
@@ -33,13 +40,19 @@ export function sessionAccountKey(
   return `${session.hostUrl}\u0000${account}`;
 }
 
+export function workspaceSpaceIdentityFromHome(
+  home: Pick<TakosMobileHome, "chatTarget"> | undefined,
+): string | undefined {
+  return home?.chatTarget?.spaceIdentity ?? home?.chatTarget?.spaceId;
+}
+
 export function workspaceScopeFromContext(
   session: Pick<MobileSession, "hostUrl" | "accountId" | "accountLabel">,
   home: Pick<TakosMobileHome, "chatTarget"> | undefined,
 ): WorkspaceScopeIdentity {
   return {
     accountKey: sessionAccountKey(session),
-    spaceId: home?.chatTarget?.spaceId,
+    spaceId: workspaceSpaceIdentityFromHome(home),
   };
 }
 
@@ -64,8 +77,65 @@ export function hasWorkspaceScopeChanged(
   return false;
 }
 
+export function nextWorkspaceScopeIdentity(
+  previous: WorkspaceScopeIdentity | undefined,
+  next: WorkspaceScopeIdentity,
+): WorkspaceScopeIdentity {
+  return {
+    accountKey: next.accountKey,
+    spaceId:
+      previous && previous.accountKey === next.accountKey
+        ? (next.spaceId ?? previous.spaceId)
+        : next.spaceId,
+  };
+}
+
+export interface RetainedHomeSnapshot {
+  readonly accountKey: string;
+  readonly spaceId?: string;
+  readonly home: TakosMobileHome;
+}
+
+/**
+ * Distinguishes definitive failures (access revoked or no workspace available)
+ * from recoverable transient errors (5xx, network timeout, offline).
+ */
+export function isDefinitiveHomeLoadFailure(error: unknown): boolean {
+  if (error instanceof TakosMobileWorkspaceUnavailableError) {
+    return true;
+  }
+  if (
+    error instanceof MobileApiError &&
+    (error.status === 401 || error.status === 403)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Preserves the last valid same-account `TakosMobileHome` across recoverable
+ * transient `refreshHome()` failures (when the controller publishes
+ * `home: undefined`), while immediately dropping it on account changes or
+ * definitive failures (401/403 or workspace unavailable).
+ */
+export function resolveRetainedHomeSnapshot(
+  currentHome: TakosMobileHome | undefined,
+  retained: RetainedHomeSnapshot | undefined,
+  currentAccountKey: string,
+  options: { readonly allowRetention?: boolean } = {},
+): TakosMobileHome | undefined {
+  if (currentHome) return currentHome;
+  if (options.allowRetention === false) return undefined;
+  if (retained && retained.accountKey === currentAccountKey) {
+    return retained.home;
+  }
+  return undefined;
+}
+
 /**
  * Resolves QuickChatComposer's selected target while strictly separating:
+ * - `threads === undefined` (transient refresh failure / unloaded chats): preserves `current`.
  * - `undefined` (uninitialized): picks the first available thread once loaded.
  * - `"__new__"` (explicit "New chat"): preserved across thread list refreshes.
  * - `pendingCreatedThreadId`: preserved while waiting for `refreshHome()` to include it.
@@ -73,10 +143,13 @@ export function hasWorkspaceScopeChanged(
  */
 export function resolveQuickChatSelectedThreadId(
   current: string | undefined,
-  threads: readonly { readonly id: string }[],
+  threads: readonly { readonly id: string }[] | undefined,
   pendingCreatedThreadId?: string,
   newThreadValue = NEW_CHAT_THREAD_VALUE,
 ): string | undefined {
+  if (threads === undefined) {
+    return current;
+  }
   if (current === undefined) {
     return threads[0]?.id;
   }
@@ -98,6 +171,12 @@ export interface PendingChatRetry {
   readonly progress: TakosMobileChatSendProgress;
 }
 
+export function chatRetryTargetKey(
+  targetThreadId: string | undefined,
+): string {
+  return targetThreadId ?? NEW_CHAT_THREAD_VALUE;
+}
+
 export function resolveChatRetryProgress(
   pending: PendingChatRetry | undefined,
   targetThreadId: string | undefined,
@@ -114,35 +193,97 @@ export function resolveChatRetryProgress(
   return pending.progress;
 }
 
+export function resolveChatRetryProgressForTarget(
+  retries: Readonly<Record<string, PendingChatRetry>>,
+  targetThreadId: string | undefined,
+  content: string,
+): {
+  readonly key: string;
+  readonly progress: TakosMobileChatSendProgress;
+} | undefined {
+  const directKey = chatRetryTargetKey(targetThreadId);
+  const direct = resolveChatRetryProgress(
+    retries[directKey],
+    targetThreadId,
+    content,
+  );
+  if (direct) {
+    return { key: directKey, progress: direct };
+  }
+  if (targetThreadId !== undefined) {
+    const fromNewChat = resolveChatRetryProgress(
+      retries[NEW_CHAT_THREAD_VALUE],
+      targetThreadId,
+      content,
+    );
+    if (fromNewChat) {
+      return { key: NEW_CHAT_THREAD_VALUE, progress: fromNewChat };
+    }
+  }
+  return undefined;
+}
+
+export function pruneEmptyThreadPlaceholders(
+  previous: Readonly<Record<string, PendingChatRetry>>,
+  threadId: string,
+): Record<string, PendingChatRetry> {
+  let changed = false;
+  const next: Record<string, PendingChatRetry> = {};
+  for (const [key, entry] of Object.entries(previous)) {
+    // If an unsent empty-thread placeholder (e.g. "__new__" after thread create
+    // succeeded but message POST failed) points at a now-populated threadId,
+    // drop it so a subsequent New chat draft never hijacks the populated thread,
+    // while preserving any distinct failed-run (messageSent) retry on that thread.
+    const isStaleEmptyThreadPlaceholder =
+      entry.progress.threadId === threadId &&
+      !entry.progress.messageSent &&
+      !entry.progress.messageId;
+    if (isStaleEmptyThreadPlaceholder) {
+      changed = true;
+      continue;
+    }
+    next[key] = entry;
+  }
+  return changed ? next : (previous as Record<string, PendingChatRetry>);
+}
+
+export function prunePendingRetriesAfterSuccess(
+  previous: Readonly<Record<string, PendingChatRetry>>,
+  input: {
+    readonly succeededKey: string;
+    readonly threadId: string;
+  },
+): Record<string, PendingChatRetry> {
+  const withoutPlaceholders = pruneEmptyThreadPlaceholders(
+    previous,
+    input.threadId,
+  );
+  if (!(input.succeededKey in withoutPlaceholders)) {
+    return withoutPlaceholders;
+  }
+  const next = { ...withoutPlaceholders };
+  delete next[input.succeededKey];
+  return next;
+}
+
 export function updateChatRetryOnDraftEdit(
   pending: PendingChatRetry | undefined,
   nextDraft: string,
 ): PendingChatRetry | undefined {
   if (!pending) return undefined;
-  if (nextDraft.trim() === pending.content) return pending;
-  // If the user edits the draft after a message was already posted (e.g. run
-  // 503), drop messageSent/messageId so the edited text is sent cleanly, while
-  // keeping any newly created threadId so we don't orphan an empty thread.
+  const normalized = nextDraft.trim();
+  if (normalized === pending.content) return pending;
+  // Once a message has already been POSTed (e.g. run stage failed with 503),
+  // NEVER carry the already-populated threadId onto a different draft (that
+  // would hijack an existing thread when the user intends New chat). Keep the
+  // original entry untouched so unchanged retries still avoid double-POST while
+  // any edited text fails content matching and submits cleanly as a new send.
   if (pending.progress.messageSent || pending.progress.messageId) {
-    if (!pending.targetThreadId && pending.progress.threadId) {
-      return {
-        targetThreadId: pending.targetThreadId,
-        content: nextDraft.trim(),
-        progress: {
-          spaceId: pending.progress.spaceId,
-          threadId: pending.progress.threadId,
-          ...(pending.progress.locale
-            ? { locale: pending.progress.locale }
-            : {}),
-          ...(pending.progress.model ? { model: pending.progress.model } : {}),
-        },
-      };
-    }
-    return undefined;
+    return pending;
   }
   return {
     ...pending,
-    content: nextDraft.trim(),
+    content: normalized,
   };
 }
 
@@ -150,6 +291,7 @@ export interface ThreadDetailState {
   readonly expanded?: boolean;
   readonly loading?: boolean;
   readonly loadingOlder?: boolean;
+  readonly stale?: boolean;
   readonly status?: string;
   readonly messages?: readonly TakosMobileThreadMessagePreview[];
   readonly total?: number;
@@ -175,9 +317,9 @@ export function applyThreadDetailPageResult(
   mode: "latest" | "older",
 ): ThreadDetailState {
   const existing = latest.messages ?? [];
-  const nextTotal = Math.max(latest.total ?? 0, page.total);
 
   if (mode === "older") {
+    const nextTotal = Math.max(latest.total ?? 0, page.total);
     return {
       ...latest,
       loading: false,
@@ -192,21 +334,32 @@ export function applyThreadDetailPageResult(
     };
   }
 
-  // When refreshing "latest" while older messages are already loaded, preserve
-  // the contiguous older history if the windows overlap or meet without a gap.
-  const canPreserveOlderWindow =
+  // On a "latest" refresh, page.total and page.messages are authoritative for
+  // [page.offset, end). Only preserve the older prefix strictly before the
+  // verified overlap with page.messages[0] (avoiding raw-offset vs filtered-
+  // message-count drift so deleted messages never survive); if no overlap can
+  // be verified, replace with the authoritative latest window cleanly.
+  const nextTotal = page.total;
+  const firstPageMessage = page.messages[0];
+  const overlapIndex =
     latest.offset !== undefined &&
-    existing.length > 0 &&
     latest.offset < page.offset &&
-    page.offset <= latest.offset + existing.length;
+    firstPageMessage !== undefined
+      ? existing.findIndex(
+          (message) =>
+            threadMessageKey(message) === threadMessageKey(firstPageMessage),
+        )
+      : -1;
 
-  if (canPreserveOlderWindow) {
+  if (overlapIndex > 0) {
+    const preservedOlder = existing.slice(0, overlapIndex);
     return {
       ...latest,
       loading: false,
       loadingOlder: false,
+      stale: false,
       status: "",
-      messages: mergeThreadMessages(page.messages, existing),
+      messages: mergeThreadMessages(preservedOlder, page.messages),
       total: nextTotal,
       offset: latest.offset,
       limit: page.limit,
@@ -219,6 +372,7 @@ export function applyThreadDetailPageResult(
     ...latest,
     loading: false,
     loadingOlder: false,
+    stale: false,
     status: "",
     messages: page.messages,
     total: nextTotal,
@@ -227,6 +381,190 @@ export function applyThreadDetailPageResult(
     hasOlder: page.hasOlder,
     nextOlderOffset: page.nextOlderOffset,
   };
+}
+
+export function isThreadDetailStaleForPreview(
+  detail: ThreadDetailState | undefined,
+  thread: Pick<
+    TakosMobileThreadPreview,
+    "lastMessage" | "recentMessages" | "previewError"
+  >,
+): boolean {
+  if (!detail || detail.messages === undefined) return false;
+  const latestPreview =
+    thread.lastMessage ??
+    thread.recentMessages?.[thread.recentMessages.length - 1];
+  const latestDetail = detail.messages[detail.messages.length - 1];
+  if (!latestPreview) {
+    return !thread.previewError && detail.messages.length > 0;
+  }
+  if (!latestDetail) return true;
+  if (threadMessageKey(latestDetail) !== threadMessageKey(latestPreview)) {
+    return true;
+  }
+  return latestDetail.text !== latestPreview.text;
+}
+
+/**
+ * Reconciles cached recent-chat thread details whenever `recentThreads`
+ * updates:
+ * - Collapsed stale threads are invalidated so re-expanding fetches latest.
+ * - Expanded stale threads are marked stale and scheduled for immediate refresh.
+ */
+export function reconcileThreadDetailsForRecentThreads(
+  previous: Readonly<Record<string, ThreadDetailState>>,
+  recentThreads: readonly TakosMobileThreadPreview[],
+): {
+  readonly next: Record<string, ThreadDetailState>;
+  readonly changed: boolean;
+  readonly invalidatedThreadIds: readonly string[];
+  readonly refreshThreads: readonly TakosMobileThreadPreview[];
+} {
+  let changed = false;
+  const next: Record<string, ThreadDetailState> = { ...previous };
+  const invalidatedThreadIds: string[] = [];
+  const refreshThreads: TakosMobileThreadPreview[] = [];
+
+  for (const thread of recentThreads) {
+    const detail = previous[thread.id];
+    if (!isThreadDetailStaleForPreview(detail, thread)) {
+      continue;
+    }
+    if (detail?.expanded) {
+      if (!detail.stale) {
+        next[thread.id] = { ...detail, stale: true };
+        changed = true;
+      }
+      if (!detail.loading && !detail.loadingOlder) {
+        refreshThreads.push(thread);
+      }
+    } else {
+      delete next[thread.id];
+      invalidatedThreadIds.push(thread.id);
+      changed = true;
+    }
+  }
+
+  return {
+    next: changed ? next : (previous as Record<string, ThreadDetailState>),
+    changed,
+    invalidatedThreadIds,
+    refreshThreads,
+  };
+}
+
+/**
+ * Extracts assistant messages that belong strictly to the turn following
+ * `submittedMessageId` (stopping at any subsequent user message), so failed or
+ * cancelled runs never display an earlier turn's assistant answer.
+ */
+export function extractRunAssistantMessagesAfterSubmission(
+  messages: readonly TakosMobileThreadMessagePreview[],
+  submittedMessageId: string | undefined,
+): readonly TakosMobileThreadMessagePreview[] {
+  if (!submittedMessageId) return [];
+  const submittedIndex = messages.findIndex(
+    (message) => message.id === submittedMessageId,
+  );
+  if (submittedIndex === -1) return [];
+  const assistantMessages: TakosMobileThreadMessagePreview[] = [];
+  for (let index = submittedIndex + 1; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (message.role === "user") break;
+    if (message.role === "assistant") {
+      assistantMessages.push(message);
+    }
+  }
+  return assistantMessages;
+}
+
+/**
+ * Loads the latest thread messages with bounded backward pagination until
+ * `submittedMessageId` is located, then extracts ONLY assistant messages from
+ * that turn. Avoids missing valid replies behind intervening tool messages
+ * while failing closed if `submittedMessageId` is not found within `maxPages`.
+ */
+export async function loadRunAssistantMessagesAfterSubmission(input: {
+  readonly loadPage: (options: {
+    readonly limit: number;
+    readonly offset?: number;
+    readonly latest?: boolean;
+  }) => Promise<TakosMobileThreadMessagesPage>;
+  readonly submittedMessageId: string | undefined;
+  readonly shouldContinue?: () => boolean;
+  readonly pageSize?: number;
+  readonly maxPages?: number;
+}): Promise<readonly TakosMobileThreadMessagePreview[]> {
+  if (!input.submittedMessageId) return [];
+  if (input.shouldContinue && !input.shouldContinue()) return [];
+  const limit = input.pageSize ?? 20;
+  const maxPages = input.maxPages ?? 5;
+  let page = await input.loadPage({ limit, latest: true });
+  if (input.shouldContinue && !input.shouldContinue()) return [];
+  let combined: readonly TakosMobileThreadMessagePreview[] = page.messages;
+
+  for (let attempt = 1; attempt < maxPages; attempt += 1) {
+    if (combined.some((message) => message.id === input.submittedMessageId)) {
+      break;
+    }
+    if (!page.hasOlder || page.nextOlderOffset === undefined) {
+      break;
+    }
+    if (input.shouldContinue && !input.shouldContinue()) return [];
+    page = await input.loadPage({
+      limit,
+      offset: page.nextOlderOffset,
+      latest: false,
+    });
+    if (input.shouldContinue && !input.shouldContinue()) return [];
+    combined = mergeThreadMessages(page.messages, combined);
+  }
+
+  return extractRunAssistantMessagesAfterSubmission(
+    combined,
+    input.submittedMessageId,
+  );
+}
+
+export interface CapsulesRetryRecoveryResult {
+  readonly capsules: readonly TakosMobileCapsulePreview[];
+  readonly apps?: readonly TakosMobileAppPreview[];
+  readonly appsError?: string;
+}
+
+/**
+ * Recovers Capsules first (so `/api/apps` outages never break Capsule retry),
+ * then loads Installed Apps with those recovered Capsules so Installed Apps
+ * recovers alongside Capsules.
+ */
+export async function loadCapsulesWithAppsRecovery(input: {
+  readonly loadCapsules: () => Promise<readonly TakosMobileCapsulePreview[]>;
+  readonly loadApps: (
+    capsules: readonly TakosMobileCapsulePreview[],
+  ) => Promise<{
+    readonly capsules: readonly TakosMobileCapsulePreview[];
+    readonly apps: readonly TakosMobileAppPreview[];
+  }>;
+  readonly onCapsulesLoaded?: (
+    capsules: readonly TakosMobileCapsulePreview[],
+  ) => boolean | void;
+}): Promise<CapsulesRetryRecoveryResult | undefined> {
+  const capsules = await input.loadCapsules();
+  if (input.onCapsulesLoaded?.(capsules) === false) {
+    return undefined;
+  }
+  try {
+    const appsResult = await input.loadApps(capsules);
+    return {
+      capsules,
+      apps: appsResult.apps,
+    };
+  } catch (error) {
+    return {
+      capsules,
+      appsError: mobileErrorMessage(error, "Failed to load installed apps."),
+    };
+  }
 }
 
 /**
@@ -601,16 +939,70 @@ export function applyPaginatedNotifications(
   return appendUniqueMobileItemsById(previous, normalized);
 }
 
+export function isNotificationHeadDisjoint(
+  existing: readonly TakosMobileNotificationPreview[],
+  freshHead: readonly TakosMobileNotificationPreview[],
+): boolean {
+  if (existing.length === 0) return false;
+  if (freshHead.length === 0) return true;
+  const freshIds = new Set(freshHead.map((item) => item.id));
+  return !existing.some((item) => freshIds.has(item.id));
+}
+
 export function reconcileInitialNotifications(
   existing: readonly TakosMobileNotificationPreview[],
   freshHead: readonly TakosMobileNotificationPreview[],
 ): readonly TakosMobileNotificationPreview[] {
-  if (existing.length === 0) return freshHead;
-  const freshById = new Map(freshHead.map((item) => [item.id, item]));
+  if (existing.length === 0 || freshHead.length === 0) return freshHead;
+  const freshIds = new Set(freshHead.map((item) => item.id));
+  const firstOverlapIndex = existing.findIndex((item) => freshIds.has(item.id));
+  if (firstOverlapIndex === -1) {
+    // Refreshed head is disjoint from the existing list: reset to the fresh
+    // head so intervening notifications are never skipped behind an old tail.
+    return freshHead;
+  }
   const updatedTail = existing
-    .filter((item) => !freshById.has(item.id))
-    .map((item) => item);
+    .slice(firstOverlapIndex)
+    .filter((item) => !freshIds.has(item.id));
   return appendUniqueMobileItemsById(freshHead, updatedTail);
+}
+
+export function reconcileNotificationInboxRefresh(input: {
+  readonly existing: readonly TakosMobileNotificationPreview[];
+  readonly freshHead: readonly TakosMobileNotificationPreview[];
+  readonly preserveTail: boolean;
+  readonly currentCursor: TakosMobileNotificationsCursor | undefined;
+  readonly freshCursor: TakosMobileNotificationsCursor | undefined;
+}): {
+  readonly notifications: readonly TakosMobileNotificationPreview[];
+  readonly cursor: TakosMobileNotificationsCursor | undefined;
+  readonly resetPagination: boolean;
+} {
+  if (!input.preserveTail) {
+    return {
+      notifications: input.freshHead,
+      cursor: input.freshCursor,
+      resetPagination: false,
+    };
+  }
+  if (
+    input.existing.length === 0 ||
+    isNotificationHeadDisjoint(input.existing, input.freshHead)
+  ) {
+    return {
+      notifications: input.freshHead,
+      cursor: input.freshCursor,
+      resetPagination: true,
+    };
+  }
+  return {
+    notifications: reconcileInitialNotifications(
+      input.existing,
+      input.freshHead,
+    ),
+    cursor: input.currentCursor,
+    resetPagination: false,
+  };
 }
 
 export interface UnreadMetricOverride {

@@ -1,5 +1,7 @@
 package jp.takos.mobile.push
 
+import android.os.Handler
+import android.os.Looper
 import app.tauri.plugin.JSObject
 import java.util.Collections
 import java.util.WeakHashMap
@@ -16,6 +18,8 @@ private val ALL_PUSH_EVENTS = setOf(
 )
 
 internal object MobilePushRuntime {
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     // Track listener activation per MobilePushPlugin instance so both retained
     // and replaced plugins queue launch notification taps across Activity
     // recreation until the WebView activates its listener, while preserving
@@ -108,39 +112,56 @@ internal object MobilePushRuntime {
         if (plugin === current) plugin = null
     }
 
+    private fun runOnMainLooper(block: () -> Unit) {
+        if (Looper.myLooper() === Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
     fun publish(event: String, payload: JSObject) {
-        val target = synchronized(this) {
-            if (event in suppressedEvents) {
-                null
-            } else {
-                val current = plugin
-                val activatedEvents = current?.let { pluginActivatedEvents[it] }
-                if (activatedEvents != null && event in activatedEvents) {
-                    current
-                } else {
-                    enqueue(event, payload)
+        // Marshal target selection, queueing, and trigger emission onto the
+        // Android main looper so publish() cannot race Activity destroy or
+        // replacement between releasing the lock and invoking trigger().
+        runOnMainLooper {
+            val target = synchronized(this) {
+                if (event in suppressedEvents) {
                     null
+                } else if (event == EVENT_TOKEN_REFRESH && !registrationEnabled) {
+                    null
+                } else {
+                    val current = plugin
+                    val activatedEvents = current?.let { pluginActivatedEvents[it] }
+                    if (activatedEvents != null && event in activatedEvents) {
+                        current
+                    } else {
+                        enqueue(event, payload)
+                        null
+                    }
                 }
             }
+            target?.emit(event, payload)
         }
-        target?.emit(event, payload)
     }
 
     fun activate(event: String, current: MobilePushPlugin) {
-        val pending = synchronized(this) {
-            // Only the currently attached plugin instance may activate events
-            // or drain pending notifications; detached or superseded plugins
-            // cannot reclaim dispatch during the destroy-to-create gap.
-            if (plugin !== current) {
-                return@synchronized emptyList<JSObject>()
+        runOnMainLooper {
+            val pending = synchronized(this) {
+                // Only the currently attached plugin instance may activate events
+                // or drain pending notifications; detached or superseded plugins
+                // cannot reclaim dispatch during the destroy-to-create gap.
+                if (plugin !== current) {
+                    return@synchronized emptyList<JSObject>()
+                }
+                suppressedEvents.remove(event)
+                val activatedEvents =
+                    pluginActivatedEvents.getOrPut(current) { mutableSetOf() }
+                activatedEvents.add(event)
+                pendingEvents.remove(event)?.toList().orEmpty()
             }
-            suppressedEvents.remove(event)
-            val activatedEvents =
-                pluginActivatedEvents.getOrPut(current) { mutableSetOf() }
-            activatedEvents.add(event)
-            pendingEvents.remove(event)?.toList().orEmpty()
+            for (payload in pending) current.emit(event, payload)
         }
-        for (payload in pending) current.emit(event, payload)
     }
 
     @Synchronized

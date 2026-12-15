@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { createTauriMobilePushPluginAdapter } from "@takosjp/mobile-kit";
 import type {
   PluginListener,
   addPluginListener,
@@ -79,15 +80,21 @@ test("Takos native push activates after registering and clears after unlisten", 
 
 test("Takos native push rejects malformed provider metadata", async () => {
   const module = createTakosMobilePushPluginModule({
-    invoke: (async () => ({
-      token: "device-token",
-      provider: "unknown",
-      environment: "production",
-    })) as typeof invoke,
+    invoke: (async (command: string) => {
+      if (command === "plugin:mobile-push|request_permission") {
+        return { granted: true };
+      }
+      return {
+        token: "device-token",
+        provider: "unknown",
+        environment: "production",
+      };
+    }) as typeof invoke,
     addPluginListener: (async () => listener()) as typeof addPluginListener,
   });
 
-  expect(module.getToken()).rejects.toThrow("provider is invalid");
+  expect(await module.requestPermission()).toEqual({ granted: true });
+  await expect(module.getToken()).rejects.toThrow("provider is invalid");
 });
 
 test("Takos native push removes a listener when native activation fails", async () => {
@@ -257,6 +264,9 @@ test("Takos native push prevents late listener activation or getToken from undoi
   const module = createTakosMobilePushPluginModule({
     invoke: (async (command: string) => {
       invoked.push(command);
+      if (command === "plugin:mobile-push|request_permission") {
+        return { granted: true };
+      }
       if (command === "plugin:mobile-push|get_token") {
         await new Promise<void>((resolve) => {
           releaseGetToken = resolve;
@@ -275,7 +285,8 @@ test("Takos native push prevents late listener activation or getToken from undoi
     }) as typeof addPluginListener,
   });
 
-  // Start listener registration and getToken BEFORE sign-out.
+  // Grant permission, then start listener registration and getToken BEFORE sign-out.
+  expect(await module.requestPermission()).toEqual({ granted: true });
   const subPromise = module.onNotificationReceived!(() => undefined);
   const tokenPromise = module.getToken();
 
@@ -302,15 +313,19 @@ test("Takos native push guards delayed permission grant after sign-out and preve
   const invoked: string[] = [];
   let releasePermission!: () => void;
   let releaseOldToken!: () => void;
+  let permissionCalls = 0;
   let getTokenCalls = 0;
 
   const module = createTakosMobilePushPluginModule({
     invoke: (async (command: string) => {
       invoked.push(command);
       if (command === "plugin:mobile-push|request_permission") {
-        await new Promise<void>((resolve) => {
-          releasePermission = resolve;
-        });
+        permissionCalls += 1;
+        if (permissionCalls === 2) {
+          await new Promise<void>((resolve) => {
+            releasePermission = resolve;
+          });
+        }
         return { granted: true };
       }
       if (command === "plugin:mobile-push|get_token") {
@@ -328,9 +343,10 @@ test("Takos native push guards delayed permission grant after sign-out and preve
     addPluginListener: (async () => listener()) as typeof addPluginListener,
   });
 
-  // Session A starts permission prompt and getToken before sign-out.
-  const permPromise = module.requestPermission();
+  // Session A obtains permission, starts getToken, and has a pending permission prompt before sign-out.
+  expect(await module.requestPermission()).toEqual({ granted: true });
   const oldTokenPromise = module.getToken();
+  const permPromise = module.requestPermission();
 
   // Session A signs out.
   await module.unregister!();
@@ -342,7 +358,8 @@ test("Takos native push guards delayed permission grant after sign-out and preve
   releasePermission();
   expect(await permPromise).toEqual({ granted: false });
 
-  // Session B signs in and obtains its token.
+  // Session B signs in, grants permission, and obtains its token.
+  expect(await module.requestPermission()).toEqual({ granted: true });
   const sessionBToken = await module.getToken();
   expect(sessionBToken.token).toBe("session-b-token");
 
@@ -364,6 +381,9 @@ test("Takos native push prevents stale token or old subscription teardown from d
   const module = createTakosMobilePushPluginModule({
     invoke: (async (command: string) => {
       invoked.push(command);
+      if (command === "plugin:mobile-push|request_permission") {
+        return { granted: true };
+      }
       if (command === "plugin:mobile-push|get_token") {
         await new Promise<void>((resolve) => {
           releaseOldToken = resolve;
@@ -382,8 +402,9 @@ test("Takos native push prevents stale token or old subscription teardown from d
     }) as typeof addPluginListener,
   });
 
-  // Session A activates listener and starts getToken, then signs out.
+  // Session A activates listener, obtains permission, and starts getToken, then signs out.
   const subA = await module.onNotificationTapped!(() => undefined);
+  expect(await module.requestPermission()).toEqual({ granted: true });
   const oldTokenPromise = module.getToken();
   await module.unregister!();
 
@@ -739,14 +760,13 @@ test("R4 #3 [P2]: Android push checks pre-API-33 enabled state, binds live activ
   );
   expect(publishBody).toContain("target?.emit(event, payload)");
 
-  // iOS MobilePushPlugin serializes ALL trigger(...) calls onto DispatchQueue.main via emitEvent.
+  // iOS MobilePushPlugin owns a stateLock-protected listener registry on DispatchQueue.main
+  // instead of calling unsynchronized Plugin.trigger(...) / Plugin.listeners.
   const directTriggerCalls = [...iosPlugin.matchAll(/\btrigger\(/gu)];
-  expect(directTriggerCalls.length).toBe(2); // Both inside emitEvent (main-thread fast path + DispatchQueue.main.async)
+  expect(directTriggerCalls).toHaveLength(0);
+  expect(iosPlugin).not.toContain("super.trigger(");
   const emitEventStart = iosPlugin.indexOf("private func emitEvent(");
   expect(emitEventStart).toBeGreaterThanOrEqual(0);
-  for (const match of directTriggerCalls) {
-    expect(match.index).toBeGreaterThan(emitEventStart);
-  }
   const iosActivateStart = iosPlugin.indexOf("func activateEvent(");
   const iosDeactivateStart = iosPlugin.indexOf("func deactivateEvent(");
   const iosPublishStart = iosPlugin.indexOf("private func publish(");
@@ -762,6 +782,205 @@ test("R4 #3 [P2]: Android push checks pre-API-33 enabled state, binds live activ
   expect(
     iosPlugin.slice(iosPublishStart, emitEventStart),
   ).toContain("self.emitEvent(event, data: payload)");
+});
+
+test("R6 [P1]: iOS MobilePushPlugin overrides registerListener/removeListener with stateLock-protected channel map and never touches unsynchronized Plugin.listeners", () => {
+  const iosPlugin = readFileSync(
+    new URL(
+      "../src-tauri/plugins/mobile-push/ios/Sources/MobilePushPlugin.swift",
+      import.meta.url,
+    ),
+    "utf8",
+  );
+
+  expect(iosPlugin).toContain(
+    "private var listenersByEvent: [String: [Channel]] = [:]",
+  );
+  expect(iosPlugin).toContain("@objc(registerListener:completionHandler:)");
+  expect(iosPlugin).toContain("@objc(removeListener:completionHandler:)");
+  expect(iosPlugin).not.toContain("super.trigger(");
+  expect([...iosPlugin.matchAll(/\btrigger\(/gu)]).toHaveLength(0);
+
+  const registerStart = iosPlugin.indexOf(
+    "@objc(registerListener:completionHandler:)",
+  );
+  const removeStart = iosPlugin.indexOf(
+    "@objc(removeListener:completionHandler:)",
+  );
+  const requestPermStart = iosPlugin.indexOf(
+    "@objc public func requestPermission(",
+  );
+  expect(registerStart).toBeGreaterThanOrEqual(0);
+  expect(removeStart).toBeGreaterThan(registerStart);
+  expect(requestPermStart).toBeGreaterThan(removeStart);
+
+  const registerBody = iosPlugin.slice(registerStart, removeStart);
+  expect(registerBody).toContain("DispatchQueue.main.async");
+  expect(registerBody).toContain("self.stateLock.lock()");
+  expect(registerBody).toContain("self.listenersByEvent[args.event]");
+  expect(registerBody).toContain("self.stateLock.unlock()");
+  expect(registerBody).toContain("invoke.resolve()");
+
+  const removeBody = iosPlugin.slice(removeStart, requestPermStart);
+  expect(removeBody).toContain("DispatchQueue.main.async");
+  expect(removeBody).toContain("self.stateLock.lock()");
+  expect(removeBody).toContain("self.listenersByEvent[args.event]");
+  expect(removeBody).toContain("$0.id != args.channelId");
+  expect(removeBody).toContain("self.stateLock.unlock()");
+  expect(removeBody).toContain("invoke.resolve()");
+
+  const emitEventStart = iosPlugin.indexOf("private func emitEvent(");
+  const tokenPayloadStart = iosPlugin.indexOf("private func tokenPayload(");
+  expect(emitEventStart).toBeGreaterThanOrEqual(0);
+  expect(tokenPayloadStart).toBeGreaterThan(emitEventStart);
+
+  const emitBody = iosPlugin.slice(emitEventStart, tokenPayloadStart);
+  expect(emitBody).toContain("self.stateLock.lock()");
+  expect(emitBody).toContain("self.listenersByEvent[event] ?? []");
+  expect(emitBody).toContain("self.stateLock.unlock()");
+  expect(emitBody).toContain("channel.send(data)");
+  expect(emitBody.indexOf("self.stateLock.unlock()")).toBeLessThan(
+    emitBody.indexOf("channel.send(data)"),
+  );
+  expect(emitBody).toContain("DispatchQueue.main.async");
+});
+
+test("R6 [P2]: sign-out between requestPermission() resolving granted and getToken() starting cancels without invoking native get_token", async () => {
+  // 1) Adapter-level reproduction: requestPermission() resolves { granted: true },
+  // then unregister() runs in the gap before adapter calls getToken().
+  const adapterCommands: string[] = [];
+  const baseModule = createTakosMobilePushPluginModule({
+    invoke: (async (command: string) => {
+      adapterCommands.push(command);
+      if (command === "plugin:mobile-push|request_permission") {
+        return { granted: true };
+      }
+      if (command === "plugin:mobile-push|get_token") {
+        return {
+          token: "must-never-be-requested",
+          provider: "apns",
+          environment: "production",
+        };
+      }
+      return undefined;
+    }) as typeof invoke,
+    addPluginListener: (async () => listener()) as typeof addPluginListener,
+  });
+
+  const adapter = createTauriMobilePushPluginAdapter({
+    mobilePush: {
+      ...baseModule,
+      async requestPermission() {
+        const result = await baseModule.requestPermission();
+        expect(result).toEqual({ granted: true });
+        await baseModule.unregister!();
+        return result;
+      },
+    },
+  });
+
+  await expect(
+    adapter.register({
+      product: "takos",
+      hostUrl: "https://takos.example",
+    }),
+  ).rejects.toThrow("cancelled by sign-out");
+  expect(adapterCommands).toEqual([
+    "plugin:mobile-push|request_permission",
+    "plugin:mobile-push|unregister",
+  ]);
+
+  // 2) Direct module sequence: Session A grant -> sign-out -> Session B grant/getToken/sign-out
+  // -> delayed Session A getToken STILL cancels without invoking native get_token.
+  const commands: string[] = [];
+  const module = createTakosMobilePushPluginModule({
+    invoke: (async (command: string) => {
+      commands.push(command);
+      if (command === "plugin:mobile-push|request_permission") {
+        return { granted: true };
+      }
+      if (command === "plugin:mobile-push|get_token") {
+        return {
+          token: "session-b-token",
+          provider: "fcm",
+          environment: "production",
+        };
+      }
+      return undefined;
+    }) as typeof invoke,
+    addPluginListener: (async () => listener()) as typeof addPluginListener,
+  });
+
+  // Calling getToken() without a granted requestPermission() in the current epoch must fail closed.
+  await expect(module.getToken()).rejects.toThrow("cancelled by sign-out");
+  expect(commands).toEqual([]);
+
+  // Session A grant -> sign-out -> getToken() must not invoke native get_token.
+  expect(await module.requestPermission()).toEqual({ granted: true });
+  await module.unregister!();
+  await expect(module.getToken()).rejects.toThrow("cancelled by sign-out");
+  expect(commands).toEqual([
+    "plugin:mobile-push|request_permission",
+    "plugin:mobile-push|unregister",
+  ]);
+
+  // Session B grant -> getToken() succeeds -> sign-out -> delayed Session A getToken() still blocked.
+  commands.length = 0;
+  expect(await module.requestPermission()).toEqual({ granted: true });
+  expect(await module.getToken()).toEqual({
+    token: "session-b-token",
+    provider: "fcm",
+    environment: "production",
+  });
+  await module.unregister!();
+  await expect(module.getToken()).rejects.toThrow("cancelled by sign-out");
+  expect(commands).toEqual([
+    "plugin:mobile-push|request_permission",
+    "plugin:mobile-push|get_token",
+    "plugin:mobile-push|unregister",
+  ]);
+});
+
+test("R6 [P2]: same-session listener activity before sign-out does not suppress corrective unregister for a late getToken", async () => {
+  const invoked: string[] = [];
+  let releaseGetToken!: () => void;
+
+  const module = createTakosMobilePushPluginModule({
+    invoke: (async (command: string) => {
+      invoked.push(command);
+      if (command === "plugin:mobile-push|request_permission") {
+        return { granted: true };
+      }
+      if (command === "plugin:mobile-push|get_token") {
+        await new Promise<void>((resolve) => {
+          releaseGetToken = resolve;
+        });
+        return {
+          token: "late-same-session-token",
+          provider: "fcm",
+          environment: "production",
+        };
+      }
+      return undefined;
+    }) as typeof invoke,
+    addPluginListener: (async () => listener()) as typeof addPluginListener,
+  });
+
+  expect(await module.requestPermission()).toEqual({ granted: true });
+  const pendingToken = module.getToken();
+  // Same-session listener activation occurs BEFORE sign-out.
+  await module.onNotificationReceived!(() => undefined);
+  await module.unregister!();
+
+  releaseGetToken();
+  await expect(pendingToken).rejects.toThrow("cancelled by sign-out");
+  expect(invoked).toEqual([
+    "plugin:mobile-push|request_permission",
+    "plugin:mobile-push|get_token",
+    "plugin:mobile-push|activate_event",
+    "plugin:mobile-push|unregister",
+    "plugin:mobile-push|unregister",
+  ]);
 });
 
 function listener(onUnregister: () => void = () => undefined): PluginListener {

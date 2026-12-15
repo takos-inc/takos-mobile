@@ -27,6 +27,8 @@ export function createTakosMobilePushPluginModule(
 ): TauriMobilePushPluginModule {
   let sessionEpoch = 0;
   let sessionActivitySeq = 0;
+  let lastUnregisterActivitySeq = 0;
+  let grantedPermissionEpoch: number | undefined;
   const latestListenerSeq = new Map<PushEventName, number>();
   const getSessionEpoch = () => sessionEpoch;
   const claimListenerSeq = (event: PushEventName) => {
@@ -50,18 +52,26 @@ export function createTakosMobilePushPluginModule(
         // return granted so the stale caller cannot proceed to getToken().
         return { granted: false };
       }
-      return { granted: readGranted(result) };
+      const granted = readGranted(result);
+      grantedPermissionEpoch = granted ? startedEpoch : undefined;
+      return { granted };
     },
     async getToken() {
+      // Bind getToken() to a permission grant from the current sessionEpoch so
+      // sign-out between requestPermission() resolving and getToken() starting
+      // can never invoke native get_token while signed out.
+      if (grantedPermissionEpoch !== sessionEpoch) {
+        throw new Error("Mobile push registration was cancelled by sign-out.");
+      }
       const startedEpoch = sessionEpoch;
-      const tokenActivitySeq = ++sessionActivitySeq;
+      sessionActivitySeq += 1;
       const result = await adapters.invoke<unknown>(
         `${COMMAND_PREFIX}get_token`,
       );
       if (sessionEpoch !== startedEpoch) {
         // Only run corrective native unregister if no newer session activity
-        // (permission, listener activation, or token request) started since.
-        if (sessionActivitySeq === tokenActivitySeq) {
+        // started after the latest sign-out boundary.
+        if (sessionActivitySeq === lastUnregisterActivitySeq) {
           await adapters
             .invoke(`${COMMAND_PREFIX}unregister`)
             .catch(() => undefined);
@@ -72,6 +82,8 @@ export function createTakosMobilePushPluginModule(
     },
     async unregister() {
       sessionEpoch += 1;
+      grantedPermissionEpoch = undefined;
+      lastUnregisterActivitySeq = sessionActivitySeq;
       await adapters.invoke(`${COMMAND_PREFIX}unregister`);
     },
     async onNotificationReceived(handler) {

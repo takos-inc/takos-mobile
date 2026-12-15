@@ -20,6 +20,16 @@ private final class EventRequest: Decodable {
     let event: String
 }
 
+private final class PushRegisterListenerArgs: Decodable {
+    let event: String
+    let handler: Channel
+}
+
+private final class PushRemoveListenerArgs: Decodable {
+    let event: String
+    let channelId: UInt64
+}
+
 private typealias DidRegisterFunction = @convention(c) (
     AnyObject,
     Selector,
@@ -176,6 +186,10 @@ public final class MobilePushPlugin: Plugin {
     fileprivate static var instance: MobilePushPlugin?
 
     private let stateLock = NSLock()
+    // Own a synchronized listener registry serialized on DispatchQueue.main
+    // instead of Tauri Plugin's unsynchronized superclass dictionary, which
+    // mutates on Tauri's IPC queue and would race main-queue event delivery.
+    private var listenersByEvent: [String: [Channel]] = [:]
     private var activatedEvents: Set<String> = []
     private var suppressedEvents: Set<String> = []
     private var pendingEvents: [String: [JSObject]] = [:]
@@ -186,6 +200,67 @@ public final class MobilePushPlugin: Plugin {
     override public func load(webview: WKWebView) {
         MobilePushPlugin.instance = self
         configureNativeLifecycle()
+    }
+
+    @objc(registerListener:completionHandler:)
+    public func handleRegisterListener(
+        _ invoke: Invoke,
+        completionHandler: @escaping (NSError?) -> Void
+    ) {
+        let args: PushRegisterListenerArgs
+        do {
+            args = try invoke.parseArgs(PushRegisterListenerArgs.self)
+        } catch {
+            completionHandler(error as NSError)
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                invoke.reject("APNs bridge is unavailable.")
+                completionHandler(nil)
+                return
+            }
+            self.stateLock.lock()
+            var channels = self.listenersByEvent[args.event] ?? []
+            channels.append(args.handler)
+            self.listenersByEvent[args.event] = channels
+            self.stateLock.unlock()
+            invoke.resolve()
+            completionHandler(nil)
+        }
+    }
+
+    @objc(removeListener:completionHandler:)
+    public func handleRemoveListener(
+        _ invoke: Invoke,
+        completionHandler: @escaping (NSError?) -> Void
+    ) {
+        let args: PushRemoveListenerArgs
+        do {
+            args = try invoke.parseArgs(PushRemoveListenerArgs.self)
+        } catch {
+            completionHandler(error as NSError)
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else {
+                invoke.reject("APNs bridge is unavailable.")
+                completionHandler(nil)
+                return
+            }
+            self.stateLock.lock()
+            if let channels = self.listenersByEvent[args.event] {
+                let remaining = channels.filter { $0.id != args.channelId }
+                if remaining.isEmpty {
+                    self.listenersByEvent.removeValue(forKey: args.event)
+                } else {
+                    self.listenersByEvent[args.event] = remaining
+                }
+            }
+            self.stateLock.unlock()
+            invoke.resolve()
+            completionHandler(nil)
+        }
     }
 
     @objc public func requestPermission(_ invoke: Invoke) {
@@ -405,16 +480,16 @@ public final class MobilePushPlugin: Plugin {
     private func publish(event: String, payload: JSObject) {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            let shouldTrigger: Bool
+            let shouldEmit: Bool
             self.stateLock.lock()
             let isSuppressed = self.suppressedEvents.contains(event)
             let isStaleTokenRefresh =
                 event == tokenRefreshEvent && !self.registrationRequested
-            shouldTrigger =
+            shouldEmit =
                 !isSuppressed &&
                 !isStaleTokenRefresh &&
                 self.activatedEvents.contains(event)
-            if !isSuppressed && !isStaleTokenRefresh && !shouldTrigger {
+            if !isSuppressed && !isStaleTokenRefresh && !shouldEmit {
                 var queue = self.pendingEvents[event] ?? []
                 if event == tokenRefreshEvent { queue.removeAll() }
                 if queue.count >= maximumPendingEvents {
@@ -424,19 +499,27 @@ public final class MobilePushPlugin: Plugin {
                 self.pendingEvents[event] = queue
             }
             self.stateLock.unlock()
-            if shouldTrigger {
+            if shouldEmit {
                 self.emitEvent(event, data: payload)
             }
         }
     }
 
     private func emitEvent(_ event: String, data: JSObject) {
-        if Thread.isMainThread {
-            trigger(event, data: data)
-        } else {
-            DispatchQueue.main.async { [weak self] in
-                self?.trigger(event, data: data)
+        let deliver = { [weak self] in
+            guard let self = self else { return }
+            let channels: [Channel]
+            self.stateLock.lock()
+            channels = self.listenersByEvent[event] ?? []
+            self.stateLock.unlock()
+            for channel in channels {
+                channel.send(data)
             }
+        }
+        if Thread.isMainThread {
+            deliver()
+        } else {
+            DispatchQueue.main.async(execute: deliver)
         }
     }
 
